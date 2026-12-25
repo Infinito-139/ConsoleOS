@@ -183,6 +183,79 @@ static void FreeGpuMem(CBcmPropertyTags &Tags, u32 nHandle)
 //       sig=PROG_END (3)+ nop    -> hi=0x309E7000, lo=0x100009E7
 //       mov tlbc, unif           -> op_add=or(21), add_a=ra(6), add_b=ra(6), raddr_a=unif(32), waddr_add=tlbc(45)
 //       Let's verify bitfields in a small C helper so there is ZERO magic-hex typo!
+static inline u64 QpuAluFull(u32 sig, u32 pm, u32 pack, u32 cond_add, u32 cond_mul,
+                             u32 waddr_add, u32 waddr_mul, u32 op_add, u32 op_mul,
+                             u32 raddr_a, u32 raddr_b,
+                             u32 add_a, u32 add_b, u32 mul_a, u32 mul_b)
+{
+    u32 hi = (sig << 28)
+           | (pm << 24)
+           | (pack << 20)
+           | (cond_add << 17)
+           | (cond_mul << 14)
+           | (waddr_add << 6)
+           | waddr_mul;
+    u32 lo = (op_mul << 29)
+           | (op_add << 24)
+           | (raddr_a << 18)
+           | (raddr_b << 12)
+           | (add_a << 9)
+           | (add_b << 6)
+           | (mul_a << 3)
+           | mul_b;
+    return ((u64)hi << 32) | lo;
+}
+
+static inline u64 QpuLdi(u32 waddr_add, u32 imm)
+{
+    u32 hi = (14u << 28) | (1u << 17) | (waddr_add << 6) | 39u;
+    return ((u64)hi << 32) | imm;
+}
+
+static void WriteTexFragShader(u64 *out)
+{
+    // Textured fragment shader using VideoCore IV TMU0 (linear RGBA8888, nearest-neighbor).
+    // Varyings: v0 = S (0..1), v1 = T (0..1)
+    // waddr_add: 32=r0, 33=r1, 39=nop, 45=tlbc, 56=tmu0_s (triggers fetch!), 57=tmu0_t
+    // sig: 1=nop, 3=thrend, 4=sbwait, 5=sb_unlock, 10=ldtmu0 (loads texel into r4!)
+    // mux: 4=r4, 5=r5, 6=ra(vary=35)
+    u32 i = 0;
+    out[i++] = QpuAluFull(1u,  0u, 0u, 1u, 0u, 32u, 39u, 1u,  0u, 35u, 39u, 6u, 5u, 0u, 0u); // fadd r0, vary, r5 (S)
+    out[i++] = QpuAluFull(1u,  0u, 0u, 1u, 0u, 33u, 39u, 1u,  0u, 35u, 39u, 6u, 5u, 0u, 0u); // fadd r1, vary, r5 (T)
+    out[i++] = QpuAluFull(1u,  0u, 0u, 1u, 0u, 57u, 39u, 21u, 0u, 39u, 39u, 1u, 1u, 0u, 0u); // mov tmu0_t, r1
+    out[i++] = QpuAluFull(1u,  0u, 0u, 1u, 0u, 56u, 39u, 21u, 0u, 39u, 39u, 0u, 0u, 0u, 0u); // mov tmu0_s, r0 (triggers fetch)
+    out[i++] = 0xA00009E7009E7000ULL;                                                        // ldtmu0 (result -> r4)
+    out[i++] = QpuAluFull(4u,  0u, 0u, 1u, 0u, 45u, 39u, 21u, 0u, 39u, 39u, 4u, 4u, 0u, 0u); // sbwait; mov tlbc, r4
+    out[i++] = 0x300009E7009E7000ULL;                                                        // thrend
+    out[i++] = 0x100009E7009E7000ULL;                                                        // nop (delay slot 1)
+    out[i++] = 0x500009E7009E7000ULL;                                                        // nop; sb_unlock (delay slot 2)
+    out[i++] = 0x100009E7009E7000ULL;                                                        // nop
+}
+
+static void WriteGouraudFragShader(u64 *out)
+{
+    // Interpolates 3 varyings (R, G, B in 0..1) and packs ABGR8888 into r3 -> tlbc.
+    // waddr: 0=ra0, 32=r0, 33=r1, 34=r2, 35=r3, 39=nop, 45=tlbc
+    // raddr: 0=ra0, 35=vary, 39=nop
+    // mux:   0=r0, 1=r1, 2=r2, 3=r3, 5=r5, 6=ra, 7=rb
+    // op_add: 1=fadd, 21=or;  op_mul: 1=fmul
+    // pm=1, pack: 12=8a(R), 13=8b(G), 14=8c(B)
+    u32 i = 0;
+    out[i++] = QpuLdi(0u, 0x3F800000u);                                            // ldi ra0, 1.0f
+    out[i++] = QpuLdi(35u, 0xFF000000u);                                           // ldi r3, 0xFF000000 (A=255)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 32u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u); // fadd r0, vary, r5 (R)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u); // fadd r1, vary, r5 (G)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 34u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u); // fadd r2, vary, r5 (B)
+    out[i++] = QpuAluFull(4u, 1u, 12u, 0u, 1u, 39u, 35u, 0u, 1u, 0u, 39u, 0u, 0u, 0u, 6u); // sbwait; fmul.8a r3, r0, ra0
+    out[i++] = QpuAluFull(1u, 1u, 13u, 0u, 1u, 39u, 35u, 0u, 1u, 0u, 39u, 0u, 0u, 1u, 6u); // fmul.8b r3, r1, ra0
+    out[i++] = QpuAluFull(1u, 1u, 14u, 0u, 1u, 39u, 35u, 0u, 1u, 0u, 39u, 0u, 0u, 2u, 6u); // fmul.8c r3, r2, ra0
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 45u, 39u, 21u, 0u, 39u, 39u, 3u, 3u, 0u, 0u);// mov tlbc, r3
+    out[i++] = 0x300009E7009E7000ULL;                                              // thrend
+    out[i++] = 0x100009E7009E7000ULL;                                              // nop (delay slot 1)
+    out[i++] = 0x500009E7009E7000ULL;                                              // nop; sb_unlock (delay slot 2)
+    out[i++] = 0x100009E7009E7000ULL;                                              // nop
+}
+
 static void WriteSolidFragShader(u64 *out, u32 argbColor)
 {
     // Exact Broadcom VideoCore IV QPU instruction encodings (Table 23/24):
@@ -266,42 +339,88 @@ TShutdownMode CKernel::Run(void)
     const u32 offTileState= 0x280000u; // TILE_W * TILE_H * 48 bytes
     const u32 offBinCL    = 0x290000u; // Binner control list
     const u32 offRenCL    = 0x2A0000u; // Renderer control list
-    const u32 offShader   = 0x2B0000u; // QPU fragment shader (16B aligned)
+    const u32 offShaderA  = 0x2B0000u; // QPU frag shader A (orange, close Z=0.2)
+    const u32 offShaderB  = 0x2B0100u; // QPU frag shader B (cyan, far Z=0.8)
     const u32 offUniforms = 0x2B1000u; // Uniforms (unused for ldi)
-    const u32 offVerts    = 0x2B2000u; // Pre-transformed vertices (12B each)
-    const u32 offNVState  = 0x2B3000u; // NV shader state record (16B aligned)
+    const u32 offVertsA   = 0x2B2000u; // Triangle A (textured, Z=0.2)
+    const u32 offVertsB   = 0x2B2100u; // Triangle B (solid, Z=0.8)
+    const u32 offNVStateA = 0x2B3000u; // NV shader state A
+    const u32 offNVStateB = 0x2B3100u; // NV shader state B
+    const u32 offTex      = 0x2C0000u; // 32x32 linear RGBA8888 checkerboard texture
 
-    // 1. Write solid orange-red fragment shader (ARGB = 0xFFFF6622)
-    WriteSolidFragShader((u64 *)(pArmBase + offShader), 0xFFFF6622u);
+    // 0. Build 32x32 checkerboard texture (white & magenta, 4x4 texel squares)
+    u32 *pTex = (u32 *)(pArmBase + offTex);
+    for (u32 ty = 0; ty < 32; ty++)
+    {
+        for (u32 tx = 0; tx < 32; tx++)
+        {
+            u32 chk = ((tx >> 2) ^ (ty >> 2)) & 1u;
+            pTex[ty * 32 + tx] = chk ? 0xFFFFFFFFu : 0xFFFF00FFu;
+        }
+    }
 
-    // 2. Write 3 pre-transformed vertices (Xs:12.4, Ys:12.4, Zs:float, 1/Wc:float = 12 bytes each)
-    u8 *vp = pArmBase + offVerts;
-    // Top center (320, 80)
-    vp = ClU16(vp, 320u << 4); vp = ClU16(vp, 80u << 4);  vp = ClFloat(vp, 0.5f); vp = ClFloat(vp, 1.0f);
-    // Bottom left (140, 400)
-    vp = ClU16(vp, 140u << 4); vp = ClU16(vp, 400u << 4); vp = ClFloat(vp, 0.5f); vp = ClFloat(vp, 1.0f);
-    // Bottom right (500, 400)
-    vp = ClU16(vp, 500u << 4); vp = ClU16(vp, 400u << 4); vp = ClFloat(vp, 0.5f); vp = ClFloat(vp, 1.0f);
+    // 0b. Write TMU0 texture config uniforms (VideoCore IV Table 29: Texture P0/P1/P2/P3)
+    //     Linear RGBA8888 (type=16 -> P0 bits [7:4] = 0 | P0 bit 31 = 1? Wait:
+    //     In VideoCore IV: P0[31:12] = base addr >> 12, P0[11:8] = miplevels (0),
+    //                      P0[7:4] = type (0 = RGBA8888, 16 = RGBA8888_LINEAR -> type=16 puts bit 0 in P1[31]!).
+    //     Broadcom Table 29 exact layout:
+    //       P0 = (busAddr & ~0xFFFu) | (0u << 8) | (0u << 4) | 0u;  // cswidth=0, miplevels=0, type_lo=0
+    //       P1 = (1u << 31) | (32u << 20) | (32u << 8) | (1u << 7) | (1u << 4) | (0u << 2) | 0u;
+    //            bit 31 = type_hi (1 -> type 16 = linear RGBA8888!)
+    //            [30:20] = height (32), [18:8] = width (32)
+    //            [7] = mag_filt (1=nearest), [6:4] = min_filt (1=nearest), [3:2] = wrap_t, [1:0] = wrap_s
+    u32 *pUni = (u32 *)(pArmBase + offUniforms);
+    pUni[0] = ((nBusBase + offTex) & 0xFFFFF000u) | (0u << 8) | (0u << 4);
+    pUni[1] = (1u << 31) | (32u << 20) | (32u << 8) | (1u << 7) | (1u << 4);
+    pUni[2] = 0u;
+    pUni[3] = 0u;
 
-    // 3. Write NV Shader State Record (16 bytes)
-    u8 *sp = pArmBase + offNVState;
-    sp = ClU8(sp, 0u);                     // flags (no fs threaded)
-    sp = ClU8(sp, 12u);                    // vertex stride = 12 bytes (Xs,Ys,Zs,1/Wc)
-    sp = ClU8(sp, 0u);                     // num uniforms (fs)
-    sp = ClU8(sp, 0u);                     // num varyings
-    sp = ClU32(sp, nBusBase + offShader);  // fs code bus addr
-    sp = ClU32(sp, nBusBase + offUniforms);// fs uniforms bus addr
-    sp = ClU32(sp, nBusBase + offVerts);   // shaded vertex data bus addr
+    // 1. Triangle A = TMU0 textured shader; Triangle B = solid orange
+    WriteTexFragShader((u64 *)(pArmBase + offShaderA));
+    WriteSolidFragShader((u64 *)(pArmBase + offShaderB), 0xFFFF6622u);
 
-    // 4. Build Binner Control List
+    // 2. Write 2 overlapping pre-transformed triangles at different Z depths:
+    //    Triangle A (textured, stride=20): Z = 0.2 (FRONT) — S, T in 0..1
+    u8 *vp = pArmBase + offVertsA;
+    // Top: (0.5, 0.0)
+    vp = ClU16(vp, 280u << 4); vp = ClU16(vp, 90u << 4);  vp = ClFloat(vp, 0.2f); vp = ClFloat(vp, 1.0f);
+    vp = ClFloat(vp, 0.5f); vp = ClFloat(vp, 0.0f);
+    // Bottom-left: (0.0, 1.0)
+    vp = ClU16(vp, 110u << 4); vp = ClU16(vp, 390u << 4); vp = ClFloat(vp, 0.2f); vp = ClFloat(vp, 1.0f);
+    vp = ClFloat(vp, 0.0f); vp = ClFloat(vp, 1.0f);
+    // Bottom-right: (1.0, 1.0)
+    vp = ClU16(vp, 430u << 4); vp = ClU16(vp, 390u << 4); vp = ClFloat(vp, 0.2f); vp = ClFloat(vp, 1.0f);
+    vp = ClFloat(vp, 1.0f); vp = ClFloat(vp, 1.0f);
+
+    //    Triangle B (solid, stride=12): Z = 0.8 (BACK, overlaps right half of Triangle A)
+    vp = pArmBase + offVertsB;
+    vp = ClU16(vp, 360u << 4); vp = ClU16(vp, 60u << 4);  vp = ClFloat(vp, 0.8f); vp = ClFloat(vp, 1.0f);
+    vp = ClU16(vp, 210u << 4); vp = ClU16(vp, 420u << 4); vp = ClFloat(vp, 0.8f); vp = ClFloat(vp, 1.0f);
+    vp = ClU16(vp, 540u << 4); vp = ClU16(vp, 420u << 4); vp = ClFloat(vp, 0.8f); vp = ClFloat(vp, 1.0f);
+
+    // 3. Write NV Shader State Records (16 bytes each)
+    u8 *sp = pArmBase + offNVStateA;
+    sp = ClU8(sp, 0u); sp = ClU8(sp, 20u); sp = ClU8(sp, 4u); sp = ClU8(sp, 2u); // stride=20, 4 uniforms, 2 varyings (S,T)
+    sp = ClU32(sp, nBusBase + offShaderA);
+    sp = ClU32(sp, nBusBase + offUniforms);
+    sp = ClU32(sp, nBusBase + offVertsA);
+
+    sp = pArmBase + offNVStateB;
+    sp = ClU8(sp, 0u); sp = ClU8(sp, 12u); sp = ClU8(sp, 0u); sp = ClU8(sp, 0u);
+    sp = ClU32(sp, nBusBase + offShaderB);
+    sp = ClU32(sp, nBusBase + offUniforms);
+    sp = ClU32(sp, nBusBase + offVertsB);
+
+    // 4. Build Binner Control List (with hardware Z-buffer enabled!)
+    //    Draw BACK (Z=0.8 green) SECOND so we prove hardware Z-test rejects it behind FRONT (Z=0.2 orange)!
     u8 *bp = pArmBase + offBinCL;
     bp = ClU8(bp, V3D_CL_TILE_BINNING_CFG);
     bp = ClU32(bp, nBusBase + offTileAlloc);
-    bp = ClU32(bp, 0x100000u);             // 1 MB tile alloc size
+    bp = ClU32(bp, 0x100000u);
     bp = ClU32(bp, nBusBase + offTileState);
     bp = ClU8(bp, TILE_W);
     bp = ClU8(bp, TILE_H);
-    bp = ClU8(bp, 0x04u);                  // bit 2 = auto-init tile state data array (no MSAA)
+    bp = ClU8(bp, 0x04u);                  // bit 2 = auto-init tile state data array
 
     bp = ClU8(bp, V3D_CL_START_TILE_BINNING);
 
@@ -309,31 +428,37 @@ TShutdownMode CKernel::Run(void)
     bp = ClU16(bp, 0u); bp = ClU16(bp, 0u);
     bp = ClU16(bp, FB_W); bp = ClU16(bp, FB_H);
 
+    // CFG_BITS byte 0: enable fwd+rev facing (0x03)
+    // CFG_BITS byte 1: depth test func LEQUAL (3 << 4 = 0x30) | Z updates enable (1 << 7 = 0x80) = 0xB0
     bp = ClU8(bp, V3D_CL_CFG_BITS);
-    bp = ClU8(bp, 0x03u);                  // enable forward + reverse facing prims
-    bp = ClU8(bp, 0x00u);                  // no depth test for Marco 1
+    bp = ClU8(bp, 0x03u);
+    bp = ClU8(bp, 0xB0u);
     bp = ClU8(bp, 0x00u);
 
     bp = ClU8(bp, V3D_CL_VIEWPORT_OFFSET);
     bp = ClU16(bp, 0u); bp = ClU16(bp, 0u);
 
+    // Draw FRONT triangle (orange, Z=0.2) FIRST
     bp = ClU8(bp, V3D_CL_NV_SHADER_STATE);
-    bp = ClU32(bp, nBusBase + offNVState);
-
+    bp = ClU32(bp, nBusBase + offNVStateA);
     bp = ClU8(bp, V3D_CL_VERTEX_ARRAY_PRIMS);
-    bp = ClU8(bp, 4u);                     // GL_TRIANGLES
-    bp = ClU32(bp, 3u);                    // 3 vertices
-    bp = ClU32(bp, 0u);                    // first vertex index
+    bp = ClU8(bp, 4u); bp = ClU32(bp, 3u); bp = ClU32(bp, 0u);
+
+    // Draw BACK triangle (green, Z=0.8) SECOND — Z-buffer must keep orange IN FRONT!
+    bp = ClU8(bp, V3D_CL_NV_SHADER_STATE);
+    bp = ClU32(bp, nBusBase + offNVStateB);
+    bp = ClU8(bp, V3D_CL_VERTEX_ARRAY_PRIMS);
+    bp = ClU8(bp, 4u); bp = ClU32(bp, 3u); bp = ClU32(bp, 0u);
 
     bp = ClU8(bp, V3D_CL_FLUSH_ALL);
     u32 nBinCLSize = (u32)(bp - (pArmBase + offBinCL));
 
-    // 5. Build Renderer Control List
+    // 5. Build Renderer Control List (dark blue clear in Circle ARGB: R=18, G=30, B=60)
     u8 *rp = pArmBase + offRenCL;
     rp = ClU8(rp, V3D_CL_CLEAR_COLORS);
-    rp = ClU32(rp, 0xFF183060u);           // clear color dark blue (word 0)
-    rp = ClU32(rp, 0xFF183060u);           // clear color dark blue (word 1)
-    rp = ClU32(rp, 0x00FFFFFFu);           // clear Z + VG mask
+    rp = ClU32(rp, 0xFF183060u);           // clear color dark blue
+    rp = ClU32(rp, 0xFF183060u);           // clear color dark blue
+    rp = ClU32(rp, 0x00FFFFFFu);           // clear Z = max (1.0)
     rp = ClU8(rp, 0u);                     // clear stencil
 
     rp = ClU8(rp, V3D_CL_TILE_RENDER_CFG);
@@ -427,13 +552,17 @@ TShutdownMode CKernel::Run(void)
     {
         for (u32 x = 0; x < FB_W && (nOx + x) < nScrW; x++)
         {
-            u32 argb = pSrc[y * FB_W + x];
-            if (argb != 0) nNonZero++;
+            u32 abgr = pSrc[y * FB_W + x];
+            if (abgr != 0) nNonZero++;
+            // Swap R <-> B for Circle ARGB screen format
+            u32 argb = (abgr & 0xFF00FF00u)
+                     | ((abgr & 0x00FF0000u) >> 16)
+                     | ((abgr & 0x000000FFu) << 16);
             m_Screen.SetPixel(nOx + x, nOy + y, argb);
         }
     }
     m_Logger.Write("v3d", LogNotice, "Non-zero pixels written by GPU: %u / %u", nNonZero, FB_W * FB_H);
-    m_Logger.Write("v3d", LogNotice, "Marco 1 complete — check HDMI for blue bg + orange triangle!");
+    m_Logger.Write("v3d", LogNotice, "Marco 4: check HDMI for CHECKERBOARD TEXTURED tri over solid tri!");
 
     FreeGpuMem(Tags, nHandle);
     return ShutdownHalt;
