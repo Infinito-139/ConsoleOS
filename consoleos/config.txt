@@ -1,0 +1,15 @@
+arm_64bit=0
+arm_freq=1200
+kernel=kernel8-32.img
+
+disable_overscan=1
+hdmi_force_hotplug=1
+hdmi_drive=2
+
+# Resolucao automatica via EDID limitada a no maximo 1080p
+max_framebuffer_width=1920
+max_framebuffer_height=1080
+framebuffer_depth=16
+framebuffer_ignore_alpha=1
+
+gpu_mem=128

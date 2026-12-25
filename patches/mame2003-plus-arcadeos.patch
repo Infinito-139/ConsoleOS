@@ -1,0 +1,106 @@
+diff --git a/Makefile b/Makefile
+index a4416cd..acbb0b9 100644
+--- a/Makefile
++++ b/Makefile
+@@ -357,6 +357,26 @@ else ifeq ($(platform), qnx)
+ 	AR = qcc -Vgcc_ntoarmv7le
+ 	LD = QCC -Vgcc_ntoarmv7le
+ 
++# ArcadeOS (Raspberry Pi 3B bare-metal ARM32, Circle + circle-stdlib/newlib)
++else ifeq ($(platform), arcadeos)
++	TARGET = $(TARGET_NAME)_libretro_arcadeos.a
++	CC = arm-none-eabi-gcc
++	CXX = arm-none-eabi-g++
++	AR = arm-none-eabi-ar
++	CIRCLE_STDLIB_ROOT ?= /home/carlos/.gemini/antigravity/scratch/circle-stdlib
++	CIRCLE_NEWLIB_INC ?= $(CIRCLE_STDLIB_ROOT)/install/arm-none-circle/include
++	PLATCFLAGS += -marm -mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard
++	PLATCFLAGS += -fomit-frame-pointer -ffast-math -ffunction-sections -fdata-sections
++	PLATCFLAGS += -nostdinc -isystem $(CIRCLE_NEWLIB_INC) -isystem $(CIRCLE_STDLIB_ROOT)/include -isystem $(CIRCLE_STDLIB_ROOT)/libs/circle/addon -isystem $(shell arm-none-eabi-gcc -print-file-name=include)
++	PLATCFLAGS += -D__circle__ -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -DSLJIT_EXECUTABLE_ALLOCATOR=0 -DSLJIT_UTIL_STACK=0 -D__STDC_NO_ATOMICS__
++	PLATCFLAGS += -Wno-error=implicit-function-declaration -Wno-error=declaration-after-statement -Wno-incompatible-pointer-types
++	CXXFLAGS = $(CFLAGS) -fno-rtti -fno-exceptions
++	CPU_ARCH := arm
++	ARM = 1
++	HAVE_ARMv6 = 1
++	HAVE_THREADS = 0
++	STATIC_LINKING = 1
++
+ # Nintendo 3DS
+ else ifeq ($(platform), ctr)
+ 	TARGET = $(TARGET_NAME)_libretro_$(platform).a
+@@ -826,9 +846,11 @@ CFLAGS += -fsigned-char  # Older MAME code assumes signed character type (x86 pl
+ 
+ CFLAGS += -DFLAC__NO_ASM -DFLAC__NO_DLL
+ CFLAGS += -DHAVE_INTTYPES_H
++ifneq ($(platform), arcadeos)
+ CFLAGS += -DHAVE_ICONV
+ CFLAGS += -DHAVE_LANGINFO_CODESET
+ CFLAGS += -DHAVE_SOCKLEN_T
++endif
+ CFLAGS += -D_LARGEFILE_SOURCE
+ CFLAGS += -D_FILE_OFFSET_BITS=64
+ 
+@@ -887,7 +909,7 @@ endif
+ # (the ST-V threaded video needs MSVC 2015's thread-local storage, the
+ # buildbot's MSVC lanes are 2005 and 2010: nothing would use the threads)
+ HAVE_THREADS ?= 1
+-ifneq (,$(filter $(platform), emscripten linux-portable ngc wii wiiu ps2 ps3 psl1ght psp1 ctr vita))
++ifneq (,$(filter $(platform), arcadeos emscripten linux-portable ngc wii wiiu ps2 ps3 psl1ght psp1 ctr vita))
+ 	HAVE_THREADS = 0
+ endif
+ ifneq (,$(findstring msvc,$(platform)))
+@@ -962,6 +984,9 @@ endif
+ endif
+ 
+ CFLAGS += $(PLATCFLAGS) $(CDEFS)
++ifeq ($(platform), arcadeos)
++CFLAGS += -O3 -mtune=cortex-a53 -funroll-loops
++endif
+ 
+ %.o: %.c
+ 	@echo Compiling $<...
+diff --git a/Makefile.common b/Makefile.common
+index f0174ba..074de82 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -2941,7 +2941,12 @@ SOURCES_C += $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c
+ endif
+ 
+ ifeq ($(STATIC_LINKING),1)
+-else
++ifneq ($(platform),arcadeos)
++EXCLUDE_LIBRETRO_COMMON = 1
++endif
++endif
++
++ifneq ($(EXCLUDE_LIBRETRO_COMMON),1)
+ SOURCES_C += \
+ 	$(LIBRETRO_COMM_DIR)/compat/compat_posix_string.c \
+ 	$(LIBRETRO_COMM_DIR)/compat/compat_snprintf.c \
+@@ -2956,7 +2961,6 @@ SOURCES_C += \
+ 	$(LIBRETRO_COMM_DIR)/streams/trans_stream_deflate.c \
+ 	$(LIBRETRO_COMM_DIR)/encodings/encoding_deflate.c \
+ 	$(LIBRETRO_COMM_DIR)/string/rstrtod.c \
+-	$(LIBRETRO_COMM_DIR)/features/features_cpu.c \
+ 	$(LIBRETRO_COMM_DIR)/streams/file_stream_transforms.c \
+ 	$(LIBRETRO_COMM_DIR)/streams/interface_stream.c \
+ 	$(LIBRETRO_COMM_DIR)/streams/memory_stream.c \
+diff --git a/src/lib/sljit/sljit_mame.h b/src/lib/sljit/sljit_mame.h
+index 8b1577e..db2babd 100644
+--- a/src/lib/sljit/sljit_mame.h
++++ b/src/lib/sljit/sljit_mame.h
+@@ -60,6 +60,13 @@
+ #define SLJIT_VERBOSE			0
+ /* code is generated and freed on the emulation thread only: no allocator locks */
+ #define SLJIT_SINGLE_THREADED	1
++#if defined(__circle__)
++#include <stddef.h>
++void *sljit_malloc_exec(size_t size);
++void sljit_free_exec(void *ptr);
++#define SLJIT_MALLOC_EXEC(size, exec_allocator_data) sljit_malloc_exec(size)
++#define SLJIT_FREE_EXEC(ptr, exec_allocator_data)    sljit_free_exec(ptr)
++#endif
+ #include "sljitLir.h"
+ #endif
+ 

@@ -1,0 +1,21 @@
+# Build outputs
+*.o
+*.d
+*.elf
+*.img
+*.lst
+*.map
+*.core
+
+# Core build artifacts & staged release
+cores/build/
+release/
+
+# Local ArcadeOS/ConsoleOS temp files
+consoleos/m_*
+arcadeos/m_*
+arcadeos-backup-*/
+
+# Editor settings
+.vscode/
+.idea/
