@@ -59,9 +59,12 @@ struct retro_audio_buffer_status_callback {
 #define RETRO_PIXEL_FORMAT_XRGB8888 1
 #define RETRO_PIXEL_FORMAT_RGB565   2
 
-#define RETRO_DEVICE_JOYPAD 1
-#define RETRO_DEVICE_ANALOG 5
+#define RETRO_DEVICE_JOYPAD   1
+#define RETRO_DEVICE_KEYBOARD 3
+#define RETRO_DEVICE_ANALOG   5
 #define RETRO_DEVICE_SUBCLASS(base, id) ((((id) + 1u) << 8) | (base))
+#define RETROK_TAB            9
+#define RETROK_F2             283
 #define RETRO_DEVICE_INDEX_ANALOG_LEFT 0
 #define RETRO_DEVICE_INDEX_ANALOG_RIGHT 1
 #define RETRO_DEVICE_ID_ANALOG_X 0
@@ -993,9 +996,10 @@ static bool retro_env_cb(unsigned cmd, void *data) {
                         { "stella2014_low_pass_filter",        "disabled" },
                         { "stella2014_mix_frames",             "disabled" },
 
-                        /* MAME 2003-Plus (Arcade) — Skip nag / warning screens */
+                        /* MAME 2003-Plus (Arcade) — Skip nag / warning screens, allow TAB/F2 pulses */
                         { "mame2003-plus_skip_disclaimer",    "enabled" },
                         { "mame2003-plus_skip_warnings",      "enabled" },
+                        { "mame2003-plus_input_interface",    "simultaneous" },
 
                         /* PrBoom (Doom / Heretic / Hexen) — Classic 320x200 */
                         { "prboom-renderer",                   "software" },
@@ -1146,8 +1150,15 @@ static void retro_audio_cb(int16_t l, int16_t r) {
     retro_audio_batch_cb(s, 1);
 }
 
+static bool g_is_mame = false;
+static int  g_kbd_pulse_key = 0;
+static int  g_kbd_pulse_frames = 0;
+
 static int16_t retro_input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port != 0) return 0;
+    if (device == RETRO_DEVICE_KEYBOARD) {
+        return (g_kbd_pulse_frames > 0 && (int)id == g_kbd_pulse_key) ? 1 : 0;
+    }
     if (device == RETRO_DEVICE_ANALOG) {
         if (index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
             if (id == RETRO_DEVICE_ID_ANALOG_X) return g_analog_lx;
@@ -1350,17 +1361,28 @@ static int show_pause_menu(const char *rom_title) {
 
     unsigned num_discs = (g_disk_cb.get_num_images) ? g_disk_cb.get_num_images() : 0;
     bool has_swap = (num_discs > 1 && g_disk_cb.set_eject_state && g_disk_cb.set_image_index);
-    int num_items = has_swap ? 4 : 3;
+
+    const char *items[6];
+    int item_actions[6]; /* 0=RESUME, 1=RESET, 2=QUIT, 3=DIP_SWITCH, 4=SERVICE_MENU, 9=SWAP_SUBMENU */
+    int num_items = 0;
+    items[num_items] = "RESUME";       item_actions[num_items++] = 0;
+    items[num_items] = "RESET";        item_actions[num_items++] = 1;
+    if (has_swap) {
+        items[num_items] = "SWAP DISC"; item_actions[num_items++] = 9;
+    }
+    if (g_is_mame) {
+        items[num_items] = "DIP SWITCH";   item_actions[num_items++] = 3;
+        items[num_items] = "SERVICE MENU"; item_actions[num_items++] = 4;
+    }
+    items[num_items] = "QUIT TO MENU"; item_actions[num_items++] = 2;
+
     int sel = 0;
     bool in_disc_swap = false;
     int sel_disc = g_disk_cb.get_image_index ? (int)g_disk_cb.get_image_index() : 0;
 
     uint8_t prev_up = 1, prev_dn = 1, prev_ok = 1, prev_bk = 1;
-    const char *items_3[3] = { "RESUME", "RESET", "QUIT TO MENU" };
-    const char *items_4[4] = { "RESUME", "RESET", "SWAP DISC", "QUIT TO MENU" };
-    const char **items = has_swap ? items_4 : items_3;
 
-    int ret_action = 0; /* 0=RESUME, 1=RESET, 2=QUIT */
+    int ret_action = 0; /* 0=RESUME, 1=RESET, 2=QUIT, 3=DIP_SWITCH, 4=SERVICE_MENU */
     while (1) {
         poll_input();
         uint8_t up = g_pad_state[RETRO_DEVICE_ID_JOYPAD_UP];
@@ -1374,15 +1396,14 @@ static int show_pause_menu(const char *rom_title) {
             if (dn && !prev_dn) sel = (sel + 1) % num_items;
             if (bk && !prev_bk) { ret_action = 0; break; }
             if (ok && !prev_ok) {
-                if (sel == 0) { ret_action = 0; break; }
-                if (sel == 1) { ret_action = 1; break; }
-                if (has_swap && sel == 2) {
+                int act = item_actions[sel];
+                if (act == 9) {
                     in_disc_swap = true;
                     sel_disc = g_disk_cb.get_image_index ? (int)g_disk_cb.get_image_index() : 0;
                     prev_ok = ok; prev_bk = bk; prev_up = up; prev_dn = dn;
                     continue;
                 }
-                ret_action = 2;
+                ret_action = act;
                 break;
             }
         } else {
@@ -1399,8 +1420,11 @@ static int show_pause_menu(const char *rom_title) {
 
         /* GarlicOS-style centered pause card */
         draw_rect(0, 0, 640, 360, COL_BG);
-        int card_h = has_swap ? 248 : 212;
-        int card_y = (326 - card_h) / 2 + 12;
+        int row_step = (num_items >= 5) ? 34 : 38;
+        int card_h = 78 + num_items * row_step;
+        if (card_h > 304) card_h = 304;
+        int card_y = (326 - card_h) / 2;
+        if (card_y < 8) card_y = 8;
         draw_rrect(150, card_y, 340, card_h, COL_BAR);
         draw_border(150, card_y, 340, card_h, COL_ACCENT);
         draw_text_center(320, card_y + 18, in_disc_swap ? "SWAP DISC" : "PAUSED", COL_TEXT, 2);
@@ -1411,11 +1435,11 @@ static int show_pause_menu(const char *rom_title) {
 
         if (!in_disc_swap) {
             for (int i = 0; i < num_items; i++) {
-                int y = card_y + 68 + i * 38;
+                int y = card_y + 66 + i * row_step;
                 bool active = (i == sel);
-                draw_rrect(178, y, 284, 28, active ? COL_SEL : COL_PANEL);
-                if (active) draw_border(178, y, 284, 28, COL_ACCENT);
-                draw_text_center(320, y + 7, items[i], active ? COL_TEXT : COL_MUTED, 2);
+                draw_rrect(178, y, 284, 26, active ? COL_SEL : COL_PANEL);
+                if (active) draw_border(178, y, 284, 26, COL_ACCENT);
+                draw_text_center(320, y + 6, items[i], active ? COL_TEXT : COL_MUTED, 2);
             }
         } else {
             unsigned cur_disc = g_disk_cb.get_image_index ? g_disk_cb.get_image_index() : 0;
@@ -1473,6 +1497,9 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     g_pixel_fmt = RETRO_PIXEL_FORMAT_RGB565;
     g_hw_active = false;
     g_hw_logged = 0;
+    g_is_mame = (strstr(core_path, "mame") != NULL);
+    g_kbd_pulse_key = 0;
+    g_kbd_pulse_frames = 0;
     g_aud_status_cb = NULL;
     memset(&g_disk_cb, 0, sizeof(g_disk_cb));
     g_num_vars = 0;
@@ -1609,6 +1636,12 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
                 } else if (choice == 2) {
                     g_quit_core = true;
                     break;
+                } else if (choice == 3) {
+                    g_kbd_pulse_key = RETROK_TAB;
+                    g_kbd_pulse_frames = 10;
+                } else if (choice == 4) {
+                    g_kbd_pulse_key = RETROK_F2;
+                    g_kbd_pulse_frames = 10;
                 }
                 next_tick = SDL_GetPerformanceCounter() + frame_ticks;
                 continue;
@@ -1620,6 +1653,7 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
             }
             r_run();
             g_run_calls++;
+            if (g_kbd_pulse_frames > 0) g_kbd_pulse_frames--;
             /* TyrQuake runs quake.rc/default.cfg (unbindall) on the first frame, wiping binds set before r_run(). */
             if (g_run_calls == 2 && r_set_port_dev && strstr(core_path, "tyrquake")) {
                 r_set_port_dev(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2));
