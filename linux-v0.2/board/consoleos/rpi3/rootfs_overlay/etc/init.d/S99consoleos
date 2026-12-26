@@ -1,0 +1,46 @@
+#!/bin/sh
+# ConsoleOS v0.2 auto-boot launcher
+
+DAEMON=/usr/bin/consoleos
+DATA_DIR=/data
+
+case "$1" in
+  start)
+    mkdir -p "$DATA_DIR/roms/atari2600" "$DATA_DIR/roms/gb" "$DATA_DIR/roms/gbc" \
+             "$DATA_DIR/roms/gba" "$DATA_DIR/roms/nes" "$DATA_DIR/roms/snes" \
+             "$DATA_DIR/roms/megadrive" "$DATA_DIR/roms/sms" "$DATA_DIR/roms/sega32x" \
+             "$DATA_DIR/roms/segacd" "$DATA_DIR/roms/psx" "$DATA_DIR/roms/n64" \
+             "$DATA_DIR/cores" "$DATA_DIR/saves" "$DATA_DIR/bios" /media
+    # Lock Pi 3B CPU to full 1200 MHz for smooth emulation
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+      [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true
+    done
+    # Mount any USB drives already attached at boot (skip whole disks with partitions)
+    modprobe -q uas 2>/dev/null || true
+    for dev in /dev/sd[a-z][0-9]* /dev/sd[a-z]; do
+      [ -b "$dev" ] || continue
+      name=$(basename "$dev")
+      case "$name" in
+        sd[a-z])
+          if ls /dev/"$name"[0-9]* >/dev/null 2>&1; then
+            continue
+          fi
+          ;;
+      esac
+      /usr/sbin/consoleos-automount add "$name" &
+    done
+    if [ -x "$DAEMON" ]; then
+      echo "Starting ConsoleOS..."
+      "$DAEMON" >/tmp/consoleos.log 2>&1 &
+    fi
+    ;;
+  stop)
+    killall consoleos 2>/dev/null || true
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+esac
+exit 0
