@@ -1,0 +1,7 @@
+config BR2_PACKAGE_CONSOLEOS_FRONTEND
+	bool "consoleos-frontend"
+	depends on BR2_PACKAGE_SDL2
+	depends on BR2_PACKAGE_MESA3D_OPENGL_ES
+	help
+	  Minimal full-screen KMS/DRM + GLES2 ConsoleOS frontend and
+	  libretro dynamic .so loader.
