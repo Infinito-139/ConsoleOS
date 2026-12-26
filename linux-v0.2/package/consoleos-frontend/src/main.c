@@ -288,6 +288,9 @@ static SDL_Window *g_win = NULL;
 static SDL_GLContext g_gl = NULL;
 static SDL_AudioDeviceID g_audio = 0;
 static SDL_GameController *g_pad = NULL;
+static SDL_JoystickID g_pad_id = -1;
+static SDL_Joystick *g_joy = NULL;
+static SDL_JoystickID g_joy_id = -1;
 
 static int g_pixel_fmt = RETRO_PIXEL_FORMAT_RGB565;
 static uint32_t g_conv_buf[1024 * 1024];
@@ -798,11 +801,58 @@ static void poll_input(void) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) g_quit_core = true;
-        if (e.type == SDL_CONTROLLERDEVICEADDED && !g_pad)
-            g_pad = SDL_GameControllerOpen(e.cdevice.which);
-        if (e.type == SDL_CONTROLLERDEVICEREMOVED && g_pad) {
+        if (e.type == SDL_CONTROLLERDEVICEADDED) {
+            int idx = e.cdevice.which;
+            if (!g_pad) {
+                g_pad = SDL_GameControllerOpen(idx);
+                if (g_pad) {
+                    SDL_Joystick *js = SDL_GameControllerGetJoystick(g_pad);
+                    g_pad_id = SDL_JoystickInstanceID(js);
+                    char guid[64] = "";
+                    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(js), guid, sizeof(guid));
+                    fprintf(stderr, "Controller connected: %s (vid=0x%04x pid=0x%04x guid=%s)\n",
+                            SDL_GameControllerName(g_pad),
+                            SDL_GameControllerGetVendor(g_pad),
+                            SDL_GameControllerGetProduct(g_pad), guid);
+                    sync_log_to_usb();
+                    if (g_joy) {
+                        SDL_JoystickClose(g_joy);
+                        g_joy = NULL;
+                        g_joy_id = -1;
+                    }
+                }
+            }
+        }
+        if (e.type == SDL_CONTROLLERDEVICEREMOVED && g_pad && e.cdevice.which == g_pad_id) {
+            fprintf(stderr, "Controller disconnected: %s\n", SDL_GameControllerName(g_pad));
             SDL_GameControllerClose(g_pad);
             g_pad = NULL;
+            g_pad_id = -1;
+        }
+        if (e.type == SDL_JOYDEVICEADDED) {
+            int idx = e.jdevice.which;
+            if (!SDL_IsGameController(idx) && !g_pad && !g_joy) {
+                g_joy = SDL_JoystickOpen(idx);
+                if (g_joy) {
+                    g_joy_id = SDL_JoystickInstanceID(g_joy);
+                    char guid[64] = "";
+                    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(g_joy), guid, sizeof(guid));
+                    fprintf(stderr, "Raw joystick fallback: %s (vid=0x%04x pid=0x%04x guid=%s btns=%d axes=%d hats=%d)\n",
+                            SDL_JoystickName(g_joy),
+                            SDL_JoystickGetVendor(g_joy),
+                            SDL_JoystickGetProduct(g_joy), guid,
+                            SDL_JoystickNumButtons(g_joy),
+                            SDL_JoystickNumAxes(g_joy),
+                            SDL_JoystickNumHats(g_joy));
+                    sync_log_to_usb();
+                }
+            }
+        }
+        if (e.type == SDL_JOYDEVICEREMOVED && g_joy && e.jdevice.which == g_joy_id) {
+            fprintf(stderr, "Raw joystick disconnected: %s\n", SDL_JoystickName(g_joy));
+            SDL_JoystickClose(g_joy);
+            g_joy = NULL;
+            g_joy_id = -1;
         }
     }
     const Uint8 *k = SDL_GetKeyboardState(NULL);
@@ -818,7 +868,8 @@ static void poll_input(void) {
     if (k[SDL_SCANCODE_Q])      g_pad_state[RETRO_DEVICE_ID_JOYPAD_L] = 1;
     if (k[SDL_SCANCODE_W])      g_pad_state[RETRO_DEVICE_ID_JOYPAD_R] = 1;
     if (k[SDL_SCANCODE_RETURN]) g_pad_state[RETRO_DEVICE_ID_JOYPAD_START] = 1;
-    if (k[SDL_SCANCODE_RSHIFT]) g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
+    if (k[SDL_SCANCODE_RSHIFT] || k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_TAB])
+        g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
     static bool prev_home = false;
     bool home_down = (k[SDL_SCANCODE_ESCAPE] != 0);
     if (g_pad) {
@@ -844,6 +895,34 @@ static void poll_input(void) {
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_BACK))       g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_GUIDE))
             home_down = true;
+    } else if (g_joy) {
+        int naxes = SDL_JoystickNumAxes(g_joy);
+        int nbtns = SDL_JoystickNumButtons(g_joy);
+        int nhats = SDL_JoystickNumHats(g_joy);
+        g_analog_lx = (naxes > 0) ? SDL_JoystickGetAxis(g_joy, 0) : 0;
+        g_analog_ly = (naxes > 1) ? SDL_JoystickGetAxis(g_joy, 1) : 0;
+        g_analog_rx = (naxes > 2) ? SDL_JoystickGetAxis(g_joy, 2) : 0;
+        g_analog_ry = (naxes > 3) ? SDL_JoystickGetAxis(g_joy, 3) : 0;
+        if (nhats > 0) {
+            Uint8 hat = SDL_JoystickGetHat(g_joy, 0);
+            if (hat & SDL_HAT_UP)    g_pad_state[RETRO_DEVICE_ID_JOYPAD_UP] = 1;
+            if (hat & SDL_HAT_DOWN)  g_pad_state[RETRO_DEVICE_ID_JOYPAD_DOWN] = 1;
+            if (hat & SDL_HAT_LEFT)  g_pad_state[RETRO_DEVICE_ID_JOYPAD_LEFT] = 1;
+            if (hat & SDL_HAT_RIGHT) g_pad_state[RETRO_DEVICE_ID_JOYPAD_RIGHT] = 1;
+        }
+        if (nbtns > 0 && SDL_JoystickGetButton(g_joy, 0))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_B] = 1;
+        if (nbtns > 1 && SDL_JoystickGetButton(g_joy, 1))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_A] = 1;
+        if (nbtns > 2 && SDL_JoystickGetButton(g_joy, 2))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_Y] = 1;
+        if (nbtns > 3 && SDL_JoystickGetButton(g_joy, 3))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_X] = 1;
+        if (nbtns > 4 && SDL_JoystickGetButton(g_joy, 4))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_L] = 1;
+        if (nbtns > 5 && SDL_JoystickGetButton(g_joy, 5))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_R] = 1;
+        if (nbtns > 6 && SDL_JoystickGetButton(g_joy, 6))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
+        if (nbtns > 7 && SDL_JoystickGetButton(g_joy, 7))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_START] = 1;
+        if (nbtns > 8 && SDL_JoystickGetButton(g_joy, 8))  home_down = true;
+        if (nbtns > 9 && SDL_JoystickGetButton(g_joy, 9))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_L3] = 1;
+        if (nbtns > 10 && SDL_JoystickGetButton(g_joy, 10)) g_pad_state[RETRO_DEVICE_ID_JOYPAD_R3] = 1;
+        if (naxes > 4 && SDL_JoystickGetAxis(g_joy, 4) > 8000) g_pad_state[RETRO_DEVICE_ID_JOYPAD_L2] = 1;
+        if (naxes > 5 && SDL_JoystickGetAxis(g_joy, 5) > 8000) g_pad_state[RETRO_DEVICE_ID_JOYPAD_R2] = 1;
     } else {
         g_analog_lx = 0; g_analog_ly = 0;
         g_analog_rx = 0; g_analog_ry = 0;
@@ -2142,8 +2221,18 @@ static void bt_refresh_devices(void) {
 }
 
 static void bt_start_scan(void) {
-    if (system("bluetoothctl power on >/dev/null 2>&1") != 0) {
-        snprintf(g_bt_status, sizeof(g_bt_status), "BT ADAPTER ERROR");
+    FILE *p = popen("bluetoothctl power on 2>&1", "r");
+    char err[128] = "";
+    int status = -1;
+    if (p) {
+        while (fgets(err, sizeof(err), p)) {
+            err[strcspn(err, "\r\n")] = '\0';
+        }
+        status = pclose(p);
+    }
+    if (status != 0) {
+        if (err[0]) snprintf(g_bt_status, sizeof(g_bt_status), "BT ERR: %.50s", err);
+        else        snprintf(g_bt_status, sizeof(g_bt_status), "BT ADAPTER ERROR");
         g_bt_scanning = false;
         return;
     }
@@ -2158,20 +2247,27 @@ static void bt_start_scan(void) {
 
 static void bt_connect_device(int idx) {
     if (idx < 0 || idx >= g_bt_count) return;
-    char cmd[256];
+    char cmd[512];
     const char *mac = g_bt_devs[idx].mac;
     if (g_bt_devs[idx].connected) {
         snprintf(cmd, sizeof(cmd), "bluetoothctl disconnect %s >/dev/null 2>&1", mac);
         int rc = system(cmd);
         snprintf(g_bt_status, sizeof(g_bt_status), rc == 0 ? "DISCONNECTED" : "DISCONNECT FAILED");
     } else {
+        /* Keep NoInputNoOutput agent alive inside one bluetoothctl session during pair+trust+connect */
         snprintf(cmd, sizeof(cmd),
-                 "bluetoothctl pair %s >/dev/null 2>&1; "
-                 "bluetoothctl trust %s >/dev/null 2>&1; "
-                 "bluetoothctl connect %s >/dev/null 2>&1",
+                 "{ printf 'agent NoInputNoOutput\\ndefault-agent\\npair %s\\n'; "
+                 "sleep 6; "
+                 "printf 'trust %s\\nconnect %s\\n'; "
+                 "sleep 4; "
+                 "printf 'quit\\n'; } | bluetoothctl >/tmp/bt-pair.log 2>&1",
                  mac, mac, mac);
         int rc = system(cmd);
+        sync();
         snprintf(g_bt_status, sizeof(g_bt_status), rc == 0 ? "CONNECTED!" : "CONNECT FAILED");
+        fprintf(stderr, "BT pair/connect %s rc=%d (SDL_NumJoysticks=%d)\n", mac, rc, SDL_NumJoysticks());
+        (void)system("cat /tmp/bt-pair.log >&2 2>/dev/null || true");
+        sync_log_to_usb();
     }
     bt_refresh_devices();
 }
@@ -2204,7 +2300,8 @@ int main(int argc, char **argv) {
         if (cg) { if (fgets(gov_s, sizeof(gov_s), cg)) gov_s[strcspn(gov_s, "\n")] = 0; fclose(cg); }
         fprintf(stderr, "CPU: %s kHz (governor=%s)\n", freq_s, gov_s);
     }
-    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER);
+    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
+    SDL_GameControllerAddMappingsFromFile("/data/gamecontrollerdb.txt");
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -2360,6 +2457,11 @@ int main(int argc, char **argv) {
                             bt_start_scan();
                             bt_scan_start = SDL_GetTicks();
                             bt_refresh_tick = 0;
+                            (void)system("(echo '=== BT DEBUG ==='; cat /tmp/bt-boot.log 2>/dev/null; "
+                                         "echo '--- /var/lib/bluetooth ---'; ls -laR /var/lib/bluetooth 2>&1; "
+                                         "echo '--- bluetoothctl ---'; bluetoothctl list 2>&1; "
+                                         "bluetoothctl devices 2>&1; bluetoothctl devices Paired 2>&1) >&2");
+                            sync_log_to_usb();
                         }
                         break;
                     case 7: if (ok && !prev_ok) { save_settings(); mode = MODE_SYSTEMS; } break;
