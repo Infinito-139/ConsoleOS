@@ -1,0 +1,23 @@
+#!/bin/sh
+# Load Bluetooth HID/input kernel modules BEFORE S40bluetoothd starts
+case "$1" in
+  start)
+    modprobe -q bluetooth 2>/dev/null || true
+    modprobe -q btbcm 2>/dev/null || true
+    modprobe -q hci_uart 2>/dev/null || true
+    modprobe -q uhid 2>/dev/null || true
+    modprobe -q hidp 2>/dev/null || true
+    modprobe -q joydev 2>/dev/null || true
+    modprobe -q hid-microsoft 2>/dev/null || true
+    modprobe -q hid-nintendo 2>/dev/null || true
+    modprobe -q hid-sony 2>/dev/null || true
+    modprobe -q hid-playstation 2>/dev/null || true
+    [ -w /sys/module/bluetooth/parameters/disable_ertm ] && echo 1 > /sys/module/bluetooth/parameters/disable_ertm 2>/dev/null || true
+    for r in /sys/class/rfkill/rfkill*; do
+      if [ -f "$r/type" ] && [ "$(cat "$r/type" 2>/dev/null)" = "bluetooth" ]; then
+        [ -w "$r/state" ] && echo 1 > "$r/state" 2>/dev/null || true
+      fi
+    done
+    ;;
+esac
+exit 0
