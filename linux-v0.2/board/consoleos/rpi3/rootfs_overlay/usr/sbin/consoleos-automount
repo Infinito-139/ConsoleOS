@@ -1,0 +1,85 @@
+#!/bin/sh
+# ConsoleOS USB storage auto-mounter (FAT32, exFAT, NTFS, ext2/3/4)
+
+ACTION="$1"
+DEVNAME="$2"
+LOG="/tmp/usb-mount.log"
+MEDIA_ROOT="/media"
+
+[ -z "$DEVNAME" ] && exit 0
+DEV="/dev/$DEVNAME"
+MNT="$MEDIA_ROOT/$DEVNAME"
+
+log() {
+    echo "$(date '+%H:%M:%S') [$ACTION $DEVNAME] $*" >> "$LOG"
+}
+
+case "$ACTION" in
+    add)
+        [ -b "$DEV" ] || exit 0
+        # Skip whole-disk nodes (e.g. sda) when partition nodes (sda1) exist
+        case "$DEVNAME" in
+            sd[a-z])
+                if ls /dev/"$DEVNAME"[0-9]* >/dev/null 2>&1; then
+                    exit 0
+                fi
+                ;;
+        esac
+        mkdir -p "$MEDIA_ROOT" "$MNT"
+        if grep -qs " $MNT " /proc/mounts; then
+            exit 0
+        fi
+
+        # Ensure optional filesystem modules are loaded
+        modprobe -q nls_utf8 2>/dev/null || true
+        modprobe -q nls_iso8859_1 2>/dev/null || true
+        modprobe -q exfat 2>/dev/null || true
+        modprobe -q ntfs3 2>/dev/null || true
+
+        FSTYPE=""
+        if command -v blkid >/dev/null 2>&1; then
+            FSTYPE=$(blkid -o value -s TYPE "$DEV" 2>/dev/null)
+        fi
+        log "detected fstype=${FSTYPE:-auto}"
+
+        OPTS="rw,noatime"
+        case "$FSTYPE" in
+            vfat|msdos)
+                mount -t vfat -o "rw,noatime,umask=000,utf8" "$DEV" "$MNT" 2>>"$LOG" \
+                || mount -t vfat -o "ro,noatime,umask=000,utf8" "$DEV" "$MNT" 2>>"$LOG"
+                ;;
+            exfat)
+                mount -t exfat -o "rw,noatime,umask=000" "$DEV" "$MNT" 2>>"$LOG" \
+                || mount -t exfat -o "ro,noatime,umask=000" "$DEV" "$MNT" 2>>"$LOG"
+                ;;
+            ntfs)
+                mount -t ntfs3 -o "rw,noatime,umask=000,iocharset=utf8" "$DEV" "$MNT" 2>>"$LOG" \
+                || mount -t ntfs3 -o "ro,noatime,umask=000,iocharset=utf8" "$DEV" "$MNT" 2>>"$LOG" \
+                || mount -t ntfs -o "ro,noatime,umask=000" "$DEV" "$MNT" 2>>"$LOG"
+                ;;
+            ext2|ext3|ext4)
+                mount -t "$FSTYPE" -o "rw,noatime" "$DEV" "$MNT" 2>>"$LOG" \
+                || mount -t "$FSTYPE" -o "ro,noatime" "$DEV" "$MNT" 2>>"$LOG"
+                ;;
+            *)
+                mount -o "$OPTS" "$DEV" "$MNT" 2>>"$LOG" \
+                || mount -o "ro,noatime" "$DEV" "$MNT" 2>>"$LOG"
+                ;;
+        esac
+
+        if grep -qs " $MNT " /proc/mounts; then
+            log "mounted at $MNT"
+        else
+            log "mount failed"
+            rmdir "$MNT" 2>/dev/null || true
+        fi
+        ;;
+    remove)
+        if grep -qs " $MNT " /proc/mounts; then
+            umount -l "$MNT" 2>>"$LOG" || true
+            log "unmounted $MNT"
+        fi
+        rmdir "$MNT" 2>/dev/null || true
+        ;;
+esac
+exit 0
