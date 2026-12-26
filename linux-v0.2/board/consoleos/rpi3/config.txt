@@ -1,0 +1,20 @@
+# ConsoleOS v0.2 — Raspberry Pi 3 Model B (aarch64 + vc4 KMS/DRM + GLES2)
+start_file=start.elf
+fixup_file=fixup.dat
+kernel=Image
+
+arm_64bit=1
+disable_overscan=1
+disable_splash=1
+boot_delay=0
+
+# VideoCore IV hardware acceleration (DRM/KMS + Mesa vc4 OpenGL ES 2.0)
+dtoverlay=vc4-kms-v3d
+max_framebuffers=2
+gpu_mem=128
+
+# Onboard audio
+dtparam=audio=on
+
+# Keep UART0 for optional serial debug
+dtoverlay=miniuart-bt
