@@ -6,6 +6,12 @@ DATA_DIR=/data
 
 case "$1" in
   start)
+    # Hide HDMI text console immediately (zero boot/init logs or cursor on screen)
+    echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
+    printf '\033[2J\033[H\033[?25l\033[?1c' > /dev/tty1 2>/dev/null || true
+    for vt in /sys/class/vtconsole/vtcon*/bind; do
+      [ -w "$vt" ] && echo 0 > "$vt" 2>/dev/null || true
+    done
     mkdir -p "$DATA_DIR/roms/arcade" "$DATA_DIR/roms/atari2600" "$DATA_DIR/roms/gb" \
              "$DATA_DIR/roms/gbc" "$DATA_DIR/roms/gba" "$DATA_DIR/roms/nes" \
              "$DATA_DIR/roms/snes" "$DATA_DIR/roms/megadrive" "$DATA_DIR/roms/sms" \
@@ -30,13 +36,41 @@ case "$1" in
       esac
       /usr/sbin/consoleos-automount add "$name" &
     done
-    # Load Bluetooth input modules for controllers (classic + BLE/HID)
+    # Load Bluetooth modules & unblock rfkill for onboard BT / controllers
+    modprobe -q bluetooth 2>/dev/null || true
+    modprobe -q btbcm 2>/dev/null || true
+    modprobe -q hci_uart 2>/dev/null || true
     modprobe -q uhid 2>/dev/null || true
     modprobe -q hidp 2>/dev/null || true
+    modprobe -q joydev 2>/dev/null || true
+    modprobe -q hid-microsoft 2>/dev/null || true
+    modprobe -q hid-nintendo 2>/dev/null || true
+    modprobe -q hid-sony 2>/dev/null || true
+    modprobe -q hid-playstation 2>/dev/null || true
+    [ -w /sys/module/bluetooth/parameters/disable_ertm ] && echo 1 > /sys/module/bluetooth/parameters/disable_ertm 2>/dev/null || true
+    for r in /sys/class/rfkill/rfkill*; do
+      if [ -f "$r/type" ] && [ "$(cat "$r/type" 2>/dev/null)" = "bluetooth" ]; then
+        [ -w "$r/state" ] && echo 1 > "$r/state" 2>/dev/null || true
+      fi
+    done
+    # Auto-power Bluetooth and wait for hci0, then reconnect paired controllers
+    (
+      i=0
+      while [ "$i" -lt 15 ]; do
+        if bluetoothctl list 2>/dev/null | grep -q Controller; then
+          break
+        fi
+        sleep 1
+        i=$((i + 1))
+      done
+      bluetoothctl power on >/tmp/bt-boot.log 2>&1 || true
+      bluetoothctl devices Trusted 2>/dev/null | while read -r _ mac _; do
+        if [ -n "$mac" ]; then
+          bluetoothctl connect "$mac" >>/tmp/bt-boot.log 2>&1 || true
+        fi
+      done
+    ) &
     if [ -x "$DAEMON" ]; then
-      echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
-      printf '\033[2J\033[H\033[?25l\033[?1c' > /dev/tty1 2>/dev/null || true
-      echo "Starting ConsoleOS..."
       "$DAEMON" >/tmp/consoleos.log 2>&1 &
     fi
     ;;
