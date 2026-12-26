@@ -1,0 +1,4 @@
+# Auto-mount USB storage partitions under /media/<dev> for ConsoleOS
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]*", ENV{ID_FS_TYPE}!="", RUN+="/usr/sbin/consoleos-automount add %k"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]", ENV{ID_FS_TYPE}!="", RUN+="/usr/sbin/consoleos-automount add %k"
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*", RUN+="/usr/sbin/consoleos-automount remove %k"
