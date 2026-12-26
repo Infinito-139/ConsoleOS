@@ -212,6 +212,66 @@ static inline u64 QpuLdi(u32 waddr_add, u32 imm)
     return ((u64)hi << 32) | imm;
 }
 
+static inline u64 QpuAluSf(u32 sig, u32 sf,
+                             u32 cond_add, u32 cond_mul,
+                             u32 waddr_add, u32 waddr_mul,
+                             u32 op_add, u32 op_mul,
+                             u32 raddr_a, u32 raddr_b,
+                             u32 add_a, u32 add_b,
+                             u32 mul_a, u32 mul_b)
+{
+    u32 hi = (sig << 28)
+           | (cond_add << 17) | (cond_mul << 14) | (sf << 13)
+           | (waddr_add << 6) | waddr_mul;
+    u32 lo = (op_mul << 29) | (op_add << 24)
+           | (raddr_a << 18) | (raddr_b << 12)
+           | (add_a << 9) | (add_b << 6) | (mul_a << 3) | mul_b;
+    return ((u64)hi << 32) | lo;
+}
+
+static void WriteTexShadeFragShader(u64 *out)
+{
+    // Marco 5: TEXEL0 * SHADE (v0=R, v1=G, v2=B, v3=S, v4=T)
+    // Exact integer packing (ftoi + shl + or -> ra3), zero MUL-pack mystery!
+    u32 i = 0;
+    out[i++] = QpuLdi(0u, 0x437F0000u);                                                      // ra0 = 255.0f
+    out[i++] = QpuLdi(1u, 0xFF000000u);                                                      // ra1 = alpha mask
+    out[i++] = QpuLdi(2u, 0x00000000u);                                                      // ra2 = 0
+    out[i++] = QpuLdi(4u, 8u);                                                               // ra4 = 8
+    out[i++] = QpuLdi(5u, 16u);                                                              // ra5 = 16
+    out[i++] = QpuLdi(6u, 255u);                                                             // ra6 = 255
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 32u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);  // r0 = v0 (R)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);  // r1 = v1 (G)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 34u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);  // r2 = v2 (B)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 0u, 1u, 39u, 32u, 0u, 1u, 0u, 39u, 0u, 0u, 0u, 6u);   // r0 = r0 * 255.0f
+    out[i++] = QpuAluFull(1u, 0u, 0u, 0u, 1u, 39u, 33u, 0u, 1u, 0u, 39u, 0u, 0u, 1u, 6u);   // r1 = r1 * 255.0f
+    out[i++] = QpuAluFull(1u, 0u, 0u, 0u, 1u, 39u, 34u, 0u, 1u, 0u, 39u, 0u, 0u, 2u, 6u);   // r2 = r2 * 255.0f
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 32u, 39u, 7u, 0u, 39u, 39u, 0u, 0u, 0u, 0u);  // r0 = ftoi(r0)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 7u, 0u, 39u, 39u, 1u, 1u, 0u, 0u);  // r1 = ftoi(r1)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 34u, 39u, 7u, 0u, 39u, 39u, 2u, 2u, 0u, 0u);  // r2 = ftoi(r2)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 32u, 39u, 20u, 0u, 6u, 39u, 0u, 6u, 0u, 0u);  // r0 &= 255 (QPU_A_AND=20)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 20u, 0u, 6u, 39u, 1u, 6u, 0u, 0u);  // r1 &= 255
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 34u, 39u, 20u, 0u, 6u, 39u, 2u, 6u, 0u, 0u);  // r2 &= 255
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 17u, 0u, 4u, 39u, 1u, 6u, 0u, 0u);  // r1 <<= 8
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 34u, 39u, 17u, 0u, 5u, 39u, 2u, 6u, 0u, 0u);  // r2 <<= 16
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 35u, 39u, 21u, 0u, 1u, 39u, 0u, 6u, 0u, 0u);  // r3 = 0xFF000000 | r0
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 35u, 39u, 21u, 0u, 39u, 39u, 3u, 1u, 0u, 0u); // r3 |= r1
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 3u, 39u, 21u, 0u, 39u, 39u, 3u, 2u, 0u, 0u);  // ra3 = r3 | r2
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 32u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);  // r0 = v3 (S)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);  // r1 = v4 (T)
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 57u, 39u, 21u, 0u, 39u, 39u, 1u, 1u, 0u, 0u); // mov tmu0_t, r1
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 56u, 39u, 21u, 0u, 39u, 39u, 0u, 0u, 0u, 0u); // mov tmu0_s, r0
+    out[i++] = 0xA00009E7009E7000ULL;                                                        // ldtmu0 -> r4
+    out[i++] = QpuAluFull(1u, 0u, 0u, 0u, 1u, 39u, 32u, 0u, 3u, 3u, 39u, 0u, 0u, 4u, 6u);   // v8muld r0, r4, ra3
+    out[i++] = QpuAluSf(1u, 1u, 1u, 0u, 39u, 39u, 20u, 0u, 1u, 39u, 4u, 6u, 0u, 0u);        // and.setf nop, r4, ra1 (QPU_A_AND=20)
+    out[i++] = QpuAluSf(1u, 0u, 2u, 0u, 42u, 39u, 21u, 0u, 2u, 39u, 6u, 6u, 0u, 0u);        // mov.zs ms_mask, 0
+    out[i++] = QpuAluSf(4u, 0u, 3u, 0u, 45u, 39u, 21u, 0u, 39u, 39u, 0u, 0u, 0u, 0u);       // sbwait; mov.zc tlbc, r0
+    out[i++] = 0x300009E7009E7000ULL;                                                        // thrend
+    out[i++] = 0x100009E7009E7000ULL;                                                        // nop
+    out[i++] = 0x500009E7009E7000ULL;                                                        // nop; sb_unlock
+    out[i++] = 0x100009E7009E7000ULL;                                                        // nop
+}
+
 static void WriteTexFragShader(u64 *out)
 {
     // Textured fragment shader using VideoCore IV TMU0 (linear RGBA8888, nearest-neighbor).
@@ -340,7 +400,7 @@ TShutdownMode CKernel::Run(void)
     const u32 offBinCL    = 0x290000u; // Binner control list
     const u32 offRenCL    = 0x2A0000u; // Renderer control list
     const u32 offShaderA  = 0x2B0000u; // QPU frag shader A (orange, close Z=0.2)
-    const u32 offShaderB  = 0x2B0100u; // QPU frag shader B (cyan, far Z=0.8)
+    const u32 offShaderB  = 0x2B0400u; // QPU frag shader B (cyan, far Z=0.8)
     const u32 offUniforms = 0x2B1000u; // Uniforms (unused for ldi)
     const u32 offVertsA   = 0x2B2000u; // Triangle A (textured, Z=0.2)
     const u32 offVertsB   = 0x2B2100u; // Triangle B (solid, Z=0.8)
@@ -348,14 +408,14 @@ TShutdownMode CKernel::Run(void)
     const u32 offNVStateB = 0x2B3100u; // NV shader state B
     const u32 offTex      = 0x2C0000u; // 32x32 linear RGBA8888 checkerboard texture
 
-    // 0. Build 32x32 checkerboard texture (white & magenta, 4x4 texel squares)
+    // 0. Build 32x32 checkerboard texture (white & mid-gray, 4x4 texel squares)
     u32 *pTex = (u32 *)(pArmBase + offTex);
     for (u32 ty = 0; ty < 32; ty++)
     {
         for (u32 tx = 0; tx < 32; tx++)
         {
             u32 chk = ((tx >> 2) ^ (ty >> 2)) & 1u;
-            pTex[ty * 32 + tx] = chk ? 0xFFFFFFFFu : 0xFFFF00FFu;
+            pTex[ty * 32 + tx] = chk ? 0xFFFFFFFFu : 0xFF808080u;
         }
     }
 
@@ -375,21 +435,24 @@ TShutdownMode CKernel::Run(void)
     pUni[2] = 0u;
     pUni[3] = 0u;
 
-    // 1. Triangle A = TMU0 textured shader; Triangle B = solid orange
-    WriteTexFragShader((u64 *)(pArmBase + offShaderA));
+    // 1. Triangle A = Marco 5 TEXEL0 * SHADE shader; Triangle B = solid orange
+    WriteTexShadeFragShader((u64 *)(pArmBase + offShaderA));
     WriteSolidFragShader((u64 *)(pArmBase + offShaderB), 0xFFFF6622u);
 
     // 2. Write 2 overlapping pre-transformed triangles at different Z depths:
-    //    Triangle A (textured, stride=20): Z = 0.2 (FRONT) — S, T in 0..1
+    //    Triangle A (textured+shaded, stride=32, num_vary=5): R,G,B,S,T
     u8 *vp = pArmBase + offVertsA;
-    // Top: (0.5, 0.0)
+    // Top: RED (1, 0, 0), UV (0.5, 0.0)
     vp = ClU16(vp, 280u << 4); vp = ClU16(vp, 90u << 4);  vp = ClFloat(vp, 0.2f); vp = ClFloat(vp, 1.0f);
+    vp = ClFloat(vp, 1.0f); vp = ClFloat(vp, 0.0f); vp = ClFloat(vp, 0.0f);
     vp = ClFloat(vp, 0.5f); vp = ClFloat(vp, 0.0f);
-    // Bottom-left: (0.0, 1.0)
+    // Bottom-left: GREEN (0, 1, 0), UV (0.0, 1.0)
     vp = ClU16(vp, 110u << 4); vp = ClU16(vp, 390u << 4); vp = ClFloat(vp, 0.2f); vp = ClFloat(vp, 1.0f);
+    vp = ClFloat(vp, 0.0f); vp = ClFloat(vp, 1.0f); vp = ClFloat(vp, 0.0f);
     vp = ClFloat(vp, 0.0f); vp = ClFloat(vp, 1.0f);
-    // Bottom-right: (1.0, 1.0)
+    // Bottom-right: BLUE (0, 0, 1), UV (1.0, 1.0)
     vp = ClU16(vp, 430u << 4); vp = ClU16(vp, 390u << 4); vp = ClFloat(vp, 0.2f); vp = ClFloat(vp, 1.0f);
+    vp = ClFloat(vp, 0.0f); vp = ClFloat(vp, 0.0f); vp = ClFloat(vp, 1.0f);
     vp = ClFloat(vp, 1.0f); vp = ClFloat(vp, 1.0f);
 
     //    Triangle B (solid, stride=12): Z = 0.8 (BACK, overlaps right half of Triangle A)
@@ -400,7 +463,7 @@ TShutdownMode CKernel::Run(void)
 
     // 3. Write NV Shader State Records (16 bytes each)
     u8 *sp = pArmBase + offNVStateA;
-    sp = ClU8(sp, 0u); sp = ClU8(sp, 20u); sp = ClU8(sp, 4u); sp = ClU8(sp, 2u); // stride=20, 4 uniforms, 2 varyings (S,T)
+    sp = ClU8(sp, 0u); sp = ClU8(sp, 32u); sp = ClU8(sp, 4u); sp = ClU8(sp, 5u); // stride=32, 4 uniforms, 5 varyings (R,G,B,S,T)
     sp = ClU32(sp, nBusBase + offShaderA);
     sp = ClU32(sp, nBusBase + offUniforms);
     sp = ClU32(sp, nBusBase + offVertsA);
@@ -562,7 +625,7 @@ TShutdownMode CKernel::Run(void)
         }
     }
     m_Logger.Write("v3d", LogNotice, "Non-zero pixels written by GPU: %u / %u", nNonZero, FB_W * FB_H);
-    m_Logger.Write("v3d", LogNotice, "Marco 4: check HDMI for CHECKERBOARD TEXTURED tri over solid tri!");
+    m_Logger.Write("v3d", LogNotice, "Marco 5: CHECKERBOARD * RGB (RED top, GREEN BL, BLUE BR) over solid!");
 
     FreeGpuMem(Tags, nHandle);
     return ShutdownHalt;
