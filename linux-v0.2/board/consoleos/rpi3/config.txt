@@ -16,5 +16,6 @@ gpu_mem=128
 # Onboard audio
 dtparam=audio=on
 
-# Keep UART0 for optional serial debug
-dtoverlay=miniuart-bt
+# Bluetooth uses PL011 UART0 (serdev + hci_uart + btbcm auto-attach)
+# Do NOT enable miniuart-bt here so onboard BT works reliably at full speed
+dtparam=bluetooth=on
