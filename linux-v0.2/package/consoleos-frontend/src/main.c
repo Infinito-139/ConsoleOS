@@ -36,6 +36,7 @@ typedef struct {
 #define RETRO_ENVIRONMENT_GET_CAN_DUPE          3
 #define RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY  9
 #define RETRO_ENVIRONMENT_SET_PIXEL_FORMAT     10
+#define RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE 13
 #define RETRO_ENVIRONMENT_SET_HW_RENDER        14
 #define RETRO_ENVIRONMENT_GET_VARIABLE         15
 #define RETRO_ENVIRONMENT_SET_VARIABLES        16
@@ -97,6 +98,19 @@ struct retro_hw_render_callback {
     retro_hw_context_reset_t context_destroy;
     bool debug_context;
 };
+
+struct retro_disk_control_callback {
+    bool (*set_eject_state)(bool ejected);
+    bool (*get_eject_state)(void);
+    unsigned (*get_image_index)(void);
+    bool (*set_image_index)(unsigned index);
+    unsigned (*get_num_images)(void);
+    bool (*replace_image_index)(unsigned index, const struct retro_game_info *info);
+    bool (*add_image_index)(void);
+};
+
+static struct retro_disk_control_callback g_disk_cb;
+static int g_initial_disc_index = 0;
 
 struct retro_log_callback {
     void (*log)(int level, const char *fmt, ...);
@@ -203,6 +217,9 @@ static unsigned g_tex_w = 0, g_tex_h = 0;
 static GLenum g_tex_fmt = GL_RGBA, g_tex_type = GL_UNSIGNED_BYTE;
 static GLuint g_prog = 0;
 static GLint g_pos_loc = 0, g_uv_loc = 0, g_tex_loc = 0;
+static GLuint g_prog_sharp = 0;
+static GLint g_s_pos_loc = 0, g_s_uv_loc = 0, g_s_tex_loc = 0;
+static GLint g_s_size_loc = 0, g_s_scale_loc = 0;
 static float g_game_aspect = 0.0f;
 
 /* Lock-friendly stereo S16 ringbuffer for click-free audio */
@@ -250,6 +267,7 @@ static uint32_t g_conv_buf[1024 * 1024];
 static uint8_t g_pad_state[16];
 static int16_t g_analog_lx = 0, g_analog_ly = 0;
 static bool g_quit_core = false;
+static bool g_pause_req = false;
 
 static bool g_hw_active = false;
 static struct retro_hw_render_callback g_hw_cb;
@@ -267,7 +285,7 @@ static char g_save_name_override[256] = "";
 /* Persistent user settings (/data/consoleos.cfg) */
 typedef struct {
     int aspect_full;       /* 0=AUTO, 1=FULL 16:9 */
-    int video_smooth;      /* 0=NEAREST, 1=LINEAR */
+    int video_smooth;      /* 0=NEAREST, 1=SHARP BILINEAR, 2=LINEAR */
     int n64_res_480p;      /* 0=320x240, 1=640x480 */
     int nes_ntsc;          /* 0=OFF, 1=COMPOSITE */
     int audio_enabled;     /* 1=ON, 0=OFF */
@@ -277,7 +295,7 @@ typedef struct {
 
 static settings_t g_cfg = {
     .aspect_full = 0,
-    .video_smooth = 0,
+    .video_smooth = 1, /* Default to crisp Sharp Bilinear */
     .n64_res_480p = 0,
     .nes_ntsc = 0,
     .audio_enabled = 1,
@@ -298,8 +316,12 @@ static void apply_cpu_governor(void) {
 }
 
 static void save_settings(void) {
+    mkdir(DATA_DIR, 0755);
     FILE *f = fopen(CFG_PATH, "w");
-    if (!f) return;
+    if (!f) {
+        fprintf(stderr, "Failed to save settings to %s\n", CFG_PATH);
+        return;
+    }
     fprintf(f, "aspect_full=%d\n", g_cfg.aspect_full);
     fprintf(f, "video_smooth=%d\n", g_cfg.video_smooth);
     fprintf(f, "n64_res_480p=%d\n", g_cfg.n64_res_480p);
@@ -307,20 +329,25 @@ static void save_settings(void) {
     fprintf(f, "audio_enabled=%d\n", g_cfg.audio_enabled);
     fprintf(f, "cpu_perf=%d\n", g_cfg.cpu_perf);
     fprintf(f, "usb_log=%d\n", g_cfg.usb_log);
+    fflush(f);
+    fsync(fileno(f));
     fclose(f);
     sync();
 }
 
 static void load_settings(void) {
     FILE *f = fopen(CFG_PATH, "r");
-    if (!f) return;
+    if (!f) {
+        save_settings();
+        return;
+    }
     char line[128];
     while (fgets(line, sizeof(line), f)) {
         char key[64];
         int val = 0;
         if (sscanf(line, "%63[^=]=%d", key, &val) == 2) {
-            if (strcmp(key, "aspect_full") == 0)   g_cfg.aspect_full = val ? 1 : 0;
-            else if (strcmp(key, "video_smooth") == 0)  g_cfg.video_smooth = val ? 1 : 0;
+            if (strcmp(key, "aspect_full") == 0)        g_cfg.aspect_full = val ? 1 : 0;
+            else if (strcmp(key, "video_smooth") == 0)  g_cfg.video_smooth = (val < 0 ? 0 : (val > 2 ? 2 : val));
             else if (strcmp(key, "n64_res_480p") == 0)  g_cfg.n64_res_480p = val ? 1 : 0;
             else if (strcmp(key, "nes_ntsc") == 0)      g_cfg.nes_ntsc = val ? 1 : 0;
             else if (strcmp(key, "audio_enabled") == 0) g_cfg.audio_enabled = val ? 1 : 0;
@@ -329,6 +356,8 @@ static void load_settings(void) {
         }
     }
     fclose(f);
+    fprintf(stderr, "Settings loaded: aspect=%d filter=%d audio=%d perf=%d usb_log=%d\n",
+            g_cfg.aspect_full, g_cfg.video_smooth, g_cfg.audio_enabled, g_cfg.cpu_perf, g_cfg.usb_log);
 }
 
 static void sync_log_to_usb(void);
@@ -558,6 +587,30 @@ static void init_gl(void) {
     g_pos_loc = glGetAttribLocation(g_prog, "aPos");
     g_uv_loc  = glGetAttribLocation(g_prog, "aUv");
     g_tex_loc = glGetUniformLocation(g_prog, "uTex");
+    static const char *fs_sharp =
+        "precision mediump float; varying vec2 vUv; uniform sampler2D uTex;"
+        "uniform vec2 uTexSize; uniform vec2 uScale;"
+        "void main(){"
+        " vec2 texel = vUv * uTexSize;"
+        " vec2 texel_floored = floor(texel);"
+        " vec2 s = fract(texel);"
+        " vec2 region = 0.5 - 0.5 / uScale;"
+        " vec2 dist = s - 0.5;"
+        " vec2 f = (dist - clamp(dist, -region, region)) * uScale + 0.5;"
+        " gl_FragColor = texture2D(uTex, (texel_floored + f) / uTexSize);"
+        "}";
+    GLuint v2 = compile_shader(GL_VERTEX_SHADER, vs);
+    GLuint f2 = compile_shader(GL_FRAGMENT_SHADER, fs_sharp);
+    g_prog_sharp = glCreateProgram();
+    glAttachShader(g_prog_sharp, v2);
+    glAttachShader(g_prog_sharp, f2);
+    glLinkProgram(g_prog_sharp);
+    g_s_pos_loc   = glGetAttribLocation(g_prog_sharp, "aPos");
+    g_s_uv_loc    = glGetAttribLocation(g_prog_sharp, "aUv");
+    g_s_tex_loc   = glGetUniformLocation(g_prog_sharp, "uTex");
+    g_s_size_loc  = glGetUniformLocation(g_prog_sharp, "uTexSize");
+    g_s_scale_loc = glGetUniformLocation(g_prog_sharp, "uScale");
+
     glGenTextures(1, &g_tex);
     glBindTexture(GL_TEXTURE_2D, g_tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -584,14 +637,47 @@ static void sanitize_gl_for_blit(int dw, int dh) {
     glUniform1i(g_tex_loc, 0);
 }
 
+static void draw_quad_with_filter(int dw, int dh, unsigned w, unsigned h,
+                                  const GLfloat verts[8], const GLfloat uvs[8],
+                                  int filter_mode) {
+    float sx = (verts[2] - verts[0]) * 0.5f;
+    float sy = (verts[5] - verts[1]) * 0.5f;
+    float out_w = (float)dw * sx;
+    float out_h = (float)dh * sy;
+    if (filter_mode == 1 && g_prog_sharp && w > 0 && h > 0) {
+        /* Sharp Bilinear */
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glUseProgram(g_prog_sharp);
+        glUniform1i(g_s_tex_loc, 0);
+        glUniform2f(g_s_size_loc, (GLfloat)w, (GLfloat)h);
+        float scx = out_w / (float)w; if (scx < 1.0f) scx = 1.0f;
+        float scy = out_h / (float)h; if (scy < 1.0f) scy = 1.0f;
+        glUniform2f(g_s_scale_loc, scx, scy);
+        glEnableVertexAttribArray(g_s_pos_loc);
+        glEnableVertexAttribArray(g_s_uv_loc);
+        glVertexAttribPointer(g_s_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, verts);
+        glVertexAttribPointer(g_s_uv_loc,  2, GL_FLOAT, GL_FALSE, 0, uvs);
+    } else {
+        GLint glf = (filter_mode == 2) ? GL_LINEAR : GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, glf);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, glf);
+        glUseProgram(g_prog);
+        glUniform1i(g_tex_loc, 0);
+        glEnableVertexAttribArray(g_pos_loc);
+        glEnableVertexAttribArray(g_uv_loc);
+        glVertexAttribPointer(g_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, verts);
+        glVertexAttribPointer(g_uv_loc,  2, GL_FLOAT, GL_FALSE, 0, uvs);
+    }
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 static void upload_and_draw_tex(const void *pixels, unsigned w, unsigned h,
-                                GLenum fmt, GLenum type, float aspect, bool smooth) {
+                                GLenum fmt, GLenum type, float aspect, int filter_mode) {
     int dw = 0, dh = 0;
     SDL_GL_GetDrawableSize(g_win, &dw, &dh);
     sanitize_gl_for_blit(dw, dh);
     glBindTexture(GL_TEXTURE_2D, g_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, smooth ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, smooth ? GL_LINEAR : GL_NEAREST);
     if (g_tex_w != w || g_tex_h != h || g_tex_fmt != fmt || g_tex_type != type) {
         glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, (GLsizei)w, (GLsizei)h, 0, fmt, type, pixels);
         g_tex_w = w; g_tex_h = h;
@@ -607,17 +693,13 @@ static void upload_and_draw_tex(const void *pixels, unsigned w, unsigned h,
     }
     GLfloat verts[8] = { -sx, -sy,  sx, -sy,  -sx, sy,  sx, sy };
     static const GLfloat uvs[8] = { 0, 1,  1, 1,  0, 0,  1, 0 };
-    glEnableVertexAttribArray(g_pos_loc);
-    glEnableVertexAttribArray(g_uv_loc);
-    glVertexAttribPointer(g_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, verts);
-    glVertexAttribPointer(g_uv_loc,  2, GL_FLOAT, GL_FALSE, 0, uvs);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    draw_quad_with_filter(dw, dh, w, h, verts, uvs, filter_mode);
     SDL_GL_SwapWindow(g_win);
 }
 
 static void present_rgba(const uint32_t *rgba, unsigned w, unsigned h) {
-    /* Menu fills full 16:9 screen */
-    upload_and_draw_tex(rgba, w, h, GL_RGBA, GL_UNSIGNED_BYTE, 0.0f, false);
+    /* Menu fills full 16:9 screen, always crisp NEAREST */
+    upload_and_draw_tex(rgba, w, h, GL_RGBA, GL_UNSIGNED_BYTE, 0.0f, 0);
 }
 
 static void poll_input(void) {
@@ -645,7 +727,7 @@ static void poll_input(void) {
     if (k[SDL_SCANCODE_W])      g_pad_state[RETRO_DEVICE_ID_JOYPAD_R] = 1;
     if (k[SDL_SCANCODE_RETURN]) g_pad_state[RETRO_DEVICE_ID_JOYPAD_START] = 1;
     if (k[SDL_SCANCODE_RSHIFT]) g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
-    if (k[SDL_SCANCODE_ESCAPE]) g_quit_core = true;
+    if (k[SDL_SCANCODE_ESCAPE]) g_pause_req = true;
     if (g_pad) {
         g_analog_lx = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX);
         g_analog_ly = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY);
@@ -661,8 +743,8 @@ static void poll_input(void) {
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) g_pad_state[RETRO_DEVICE_ID_JOYPAD_R] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_START))      g_pad_state[RETRO_DEVICE_ID_JOYPAD_START] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_BACK))       g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
-        if (g_pad_state[RETRO_DEVICE_ID_JOYPAD_START] && g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT])
-            g_quit_core = true;
+        if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_GUIDE))
+            g_pause_req = true;
     } else {
         g_analog_lx = 0; g_analog_ly = 0;
     }
@@ -685,6 +767,12 @@ static bool retro_env_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
             if (data) ((struct retro_log_callback *)data)->log = core_log_cb;
             return true;
+        case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE:
+            if (data) {
+                g_disk_cb = *(const struct retro_disk_control_callback *)data;
+                return true;
+            }
+            return false;
         case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
             if (data) *(unsigned *)data = RETRO_HW_CONTEXT_OPENGLES2;
             return true;
@@ -841,8 +929,6 @@ static void retro_video_cb(const void *data, unsigned w, unsigned h, size_t pitc
         SDL_GL_GetDrawableSize(g_win, &dw, &dh);
         sanitize_gl_for_blit(dw, dh);
         glBindTexture(GL_TEXTURE_2D, g_hw_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, g_cfg.video_smooth ? GL_LINEAR : GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, g_cfg.video_smooth ? GL_LINEAR : GL_NEAREST);
         float ar = g_cfg.aspect_full ? 0.0f : ((g_game_aspect > 0.1f) ? g_game_aspect : ((float)w / (float)h));
         float sx = 1.0f, sy = 1.0f;
         if (ar > 0.1f && dw > 0 && dh > 0) {
@@ -853,11 +939,7 @@ static void retro_video_cb(const void *data, unsigned w, unsigned h, size_t pitc
         GLfloat verts[8] = { -sx, -sy,  sx, -sy,  -sx, sy,  sx, sy };
         static const GLfloat uvs_bl[8] = {  0, 0,  1, 0,   0,1,  1,1 };
         static const GLfloat uvs_tl[8] = {  0, 1,  1, 1,   0,0,  1,0 };
-        glEnableVertexAttribArray(g_pos_loc);
-        glEnableVertexAttribArray(g_uv_loc);
-        glVertexAttribPointer(g_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, verts);
-        glVertexAttribPointer(g_uv_loc,  2, GL_FLOAT, GL_FALSE, 0, g_hw_cb.bottom_left_origin ? uvs_bl : uvs_tl);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        draw_quad_with_filter(dw, dh, w, h, verts, g_hw_cb.bottom_left_origin ? uvs_bl : uvs_tl, g_cfg.video_smooth);
         if (!g_hw_logged) {
             g_hw_logged = 1;
             fprintf(stderr, "First HW frame presented: core=%ux%u drawable=%dx%d ar=%.3f fbo=%u err=0x%x\n",
@@ -870,7 +952,7 @@ static void retro_video_cb(const void *data, unsigned w, unsigned h, size_t pitc
     g_vid_sw++;
     if (w * h > 1024 * 1024) return;
     float ar = g_cfg.aspect_full ? 0.0f : ((g_game_aspect > 0.1f) ? g_game_aspect : ((float)w / (float)h));
-    bool smooth = (g_cfg.video_smooth != 0);
+    int filter_mode = g_cfg.video_smooth;
     if (g_pixel_fmt == RETRO_PIXEL_FORMAT_RGB565) {
         const uint16_t *pixels = (const uint16_t *)data;
         if (pitch != w * 2) {
@@ -880,7 +962,7 @@ static void retro_video_cb(const void *data, unsigned w, unsigned h, size_t pitc
             }
             pixels = dst;
         }
-        upload_and_draw_tex(pixels, w, h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, ar, smooth);
+        upload_and_draw_tex(pixels, w, h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, ar, filter_mode);
         return;
     }
     if (g_pixel_fmt == RETRO_PIXEL_FORMAT_XRGB8888) {
@@ -905,7 +987,7 @@ static void retro_video_cb(const void *data, unsigned w, unsigned h, size_t pitc
             }
         }
     }
-    upload_and_draw_tex(g_conv_buf, w, h, GL_RGBA, GL_UNSIGNED_BYTE, ar, smooth);
+    upload_and_draw_tex(g_conv_buf, w, h, GL_RGBA, GL_UNSIGNED_BYTE, ar, filter_mode);
 }
 
 static size_t retro_audio_batch_cb(const int16_t *data, size_t frames) {
@@ -1029,6 +1111,129 @@ static bool extract_zip_rom(const char *zip_path, const char *valid_exts,
     return true;
 }
 
+static void swap_to_disc(unsigned idx) {
+    if (!g_disk_cb.set_eject_state || !g_disk_cb.set_image_index) return;
+    unsigned cur = g_disk_cb.get_image_index ? g_disk_cb.get_image_index() : 0;
+    if (cur == idx) return;
+    fprintf(stderr, "Swapping disc: %u -> %u\n", cur + 1, idx + 1);
+    g_disk_cb.set_eject_state(true);
+    g_disk_cb.set_image_index(idx);
+    g_disk_cb.set_eject_state(false);
+}
+
+static int show_pause_menu(const char *rom_title) {
+    if (g_audio) SDL_PauseAudioDevice(g_audio, 1);
+
+    /* Wait until HOME / ESC is released so we don't bounce */
+    for (int i = 0; i < 60; i++) {
+        poll_input();
+        bool home = g_pad && SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_GUIDE);
+        const Uint8 *k = SDL_GetKeyboardState(NULL);
+        if (!home && !k[SDL_SCANCODE_ESCAPE]) break;
+        SDL_Delay(10);
+    }
+    g_pause_req = false;
+
+    unsigned num_discs = (g_disk_cb.get_num_images) ? g_disk_cb.get_num_images() : 0;
+    bool has_swap = (num_discs > 1 && g_disk_cb.set_eject_state && g_disk_cb.set_image_index);
+    int num_items = has_swap ? 4 : 3;
+    int sel = 0;
+    bool in_disc_swap = false;
+    int sel_disc = g_disk_cb.get_image_index ? (int)g_disk_cb.get_image_index() : 0;
+
+    uint8_t prev_up = 1, prev_dn = 1, prev_ok = 1, prev_bk = 1;
+    const char *items_3[3] = { "RESUME", "RESET", "QUIT TO MENU" };
+    const char *items_4[4] = { "RESUME", "RESET", "SWAP DISC", "QUIT TO MENU" };
+    const char **items = has_swap ? items_4 : items_3;
+
+    int ret_action = 0; /* 0=RESUME, 1=RESET, 2=QUIT */
+    while (1) {
+        poll_input();
+        uint8_t up = g_pad_state[RETRO_DEVICE_ID_JOYPAD_UP];
+        uint8_t dn = g_pad_state[RETRO_DEVICE_ID_JOYPAD_DOWN];
+        uint8_t ok = g_pad_state[RETRO_DEVICE_ID_JOYPAD_B] || g_pad_state[RETRO_DEVICE_ID_JOYPAD_START];
+        uint8_t bk = g_pad_state[RETRO_DEVICE_ID_JOYPAD_A];
+
+        if (g_pause_req) { g_pause_req = false; ret_action = 0; break; }
+        if (!in_disc_swap) {
+            if (up && !prev_up) sel = (sel + num_items - 1) % num_items;
+            if (dn && !prev_dn) sel = (sel + 1) % num_items;
+            if (bk && !prev_bk) { ret_action = 0; break; }
+            if (ok && !prev_ok) {
+                if (sel == 0) { ret_action = 0; break; }
+                if (sel == 1) { ret_action = 1; break; }
+                if (has_swap && sel == 2) {
+                    in_disc_swap = true;
+                    sel_disc = g_disk_cb.get_image_index ? (int)g_disk_cb.get_image_index() : 0;
+                    prev_ok = ok; prev_bk = bk; prev_up = up; prev_dn = dn;
+                    continue;
+                }
+                ret_action = 2;
+                break;
+            }
+        } else {
+            if (up && !prev_up) sel_disc = (sel_disc + (int)num_discs - 1) % (int)num_discs;
+            if (dn && !prev_dn) sel_disc = (sel_disc + 1) % (int)num_discs;
+            if (bk && !prev_bk) in_disc_swap = false;
+            if (ok && !prev_ok) {
+                swap_to_disc((unsigned)sel_disc);
+                ret_action = 0;
+                break;
+            }
+        }
+        prev_up = up; prev_dn = dn; prev_ok = ok; prev_bk = bk;
+
+        /* GarlicOS-style centered pause card */
+        draw_rect(0, 0, 640, 360, COL_BG);
+        int card_h = has_swap ? 248 : 212;
+        int card_y = (326 - card_h) / 2 + 12;
+        draw_rrect(150, card_y, 340, card_h, COL_BAR);
+        draw_border(150, card_y, 340, card_h, COL_ACCENT);
+        draw_text_center(320, card_y + 18, in_disc_swap ? "SWAP DISC" : "PAUSED", COL_TEXT, 2);
+        char sub[48];
+        snprintf(sub, sizeof(sub), "%.42s", rom_title);
+        draw_text_center(320, card_y + 42, sub, COL_MUTED, 1);
+        draw_rect(170, card_y + 56, 300, 1, COL_BORDER);
+
+        if (!in_disc_swap) {
+            for (int i = 0; i < num_items; i++) {
+                int y = card_y + 68 + i * 38;
+                bool active = (i == sel);
+                draw_rrect(178, y, 284, 28, active ? COL_SEL : COL_PANEL);
+                if (active) draw_border(178, y, 284, 28, COL_ACCENT);
+                draw_text_center(320, y + 7, items[i], active ? COL_TEXT : COL_MUTED, 2);
+            }
+        } else {
+            unsigned cur_disc = g_disk_cb.get_image_index ? g_disk_cb.get_image_index() : 0;
+            for (int i = 0; i < (int)num_discs && i < 5; i++) {
+                int y = card_y + 68 + i * 32;
+                bool active = (i == sel_disc);
+                draw_rrect(178, y, 284, 24, active ? COL_SEL : COL_PANEL);
+                if (active) draw_border(178, y, 284, 24, COL_ACCENT);
+                char dlbl[32];
+                snprintf(dlbl, sizeof(dlbl), "DISC %d", i + 1);
+                draw_text(196, y + 5, dlbl, active ? COL_TEXT : COL_MUTED, 2);
+                if ((unsigned)i == cur_disc) {
+                    draw_pill(402, y + 5, "ACTIVE", COL_GREEN, COL_BG);
+                }
+            }
+        }
+
+        draw_rect(0, 326, 640, 1, COL_BORDER);
+        draw_rect(0, 327, 640, 33, COL_BAR);
+        int bx = 18;
+        bx += draw_pill(bx, 337, "A", COL_BG, COL_ACCENT) + 4;
+        draw_text(bx, 340, in_disc_swap ? "SWAP" : "SELECT", COL_MUTED, 1); bx += 54;
+        bx += draw_pill(bx, 337, "B", COL_BG, COL_TEXT) + 4;
+        draw_text(bx, 340, in_disc_swap ? "BACK" : "RESUME", COL_MUTED, 1);
+        present_rgba(g_ui_fb, 640, 360);
+        SDL_Delay(16);
+    }
+
+    if (g_audio && g_aud_started) SDL_PauseAudioDevice(g_audio, 0);
+    return ret_action;
+}
+
 static void run_libretro_game(const char *core_path, const char *rom_path) {
     void *h = dlopen(core_path, RTLD_LAZY);
     if (!h) { fprintf(stderr, "dlopen(%s): %s\n", core_path, dlerror()); return; }
@@ -1046,6 +1251,7 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     bool (*r_load)(const struct retro_game_info *) = dlsym(h, "retro_load_game");
     void (*r_unload)(void) = dlsym(h, "retro_unload_game");
     void (*r_run)(void) = dlsym(h, "retro_run");
+    void (*r_reset)(void) = dlsym(h, "retro_reset");
     void *(*r_mem)(unsigned) = dlsym(h, "retro_get_memory_data");
     size_t (*r_memsz)(unsigned) = dlsym(h, "retro_get_memory_size");
 
@@ -1053,6 +1259,7 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     g_hw_active = false;
     g_hw_logged = 0;
     g_aud_status_cb = NULL;
+    memset(&g_disk_cb, 0, sizeof(g_disk_cb));
     g_num_vars = 0;
     memset(&g_hw_cb, 0, sizeof(g_hw_cb));
     set_env(retro_env_cb);
@@ -1099,6 +1306,10 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     }
 
     if (r_load(&gi)) {
+        if (g_initial_disc_index > 0) {
+            swap_to_disc((unsigned)g_initial_disc_index);
+            g_initial_disc_index = 0;
+        }
         struct retro_system_av_info av;
         memset(&av, 0, sizeof(av));
         r_get_av(&av);
@@ -1152,6 +1363,7 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
         g_vid_calls = g_vid_null = g_vid_hw = g_vid_sw = 0;
         g_run_calls = 0;
         g_quit_core = false;
+        g_pause_req = false;
 
         double target_fps = av.timing.fps;
         if (target_fps < 25.0 || target_fps > 75.0) target_fps = 60.0;
@@ -1166,6 +1378,20 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
                 target_fps, want.freq, g_aud_prebuf_frames, max_audio_frames);
 
         while (!g_quit_core) {
+            if (g_pause_req) {
+                const char *bn = strrchr(rom_path, '/');
+                int choice = show_pause_menu(bn ? bn + 1 : rom_path);
+                if (choice == 1 && r_reset) {
+                    r_reset();
+                    g_aud_r = g_aud_w = 0;
+                    g_aud_started = false;
+                } else if (choice == 2) {
+                    g_quit_core = true;
+                    break;
+                }
+                next_tick = SDL_GetPerformanceCounter() + frame_ticks;
+                continue;
+            }
             if (g_aud_status_cb) {
                 unsigned used = aud_ring_used();
                 unsigned occ = (used >= g_aud_target_frames) ? 100 : (used * 100 / g_aud_target_frames);
@@ -1371,6 +1597,12 @@ static int scan_roms_dir(const char *dirpath, bool is_usb, rom_entry_t *out, int
     return count;
 }
 
+static int cmp_rom_entries(const void *a, const void *b) {
+    const rom_entry_t *ra = (const rom_entry_t *)a;
+    const rom_entry_t *rb = (const rom_entry_t *)b;
+    return strcasecmp(ra->name, rb->name);
+}
+
 static int scan_roms(const char *sys_id, rom_entry_t *out) {
     int n = 0;
     char dirpath[PATH_MAX_LEN];
@@ -1384,6 +1616,7 @@ static int scan_roms(const char *sys_id, rom_entry_t *out) {
     }
     snprintf(dirpath, sizeof(dirpath), DATA_DIR "/roms/%s", sys_id);
     n = scan_roms_dir(dirpath, false, out, n);
+    if (n > 1) qsort(out, (size_t)n, sizeof(rom_entry_t), cmp_rom_entries);
     return n;
 }
 
@@ -1504,9 +1737,10 @@ int main(int argc, char **argv) {
                 char core_p[PATH_MAX_LEN];
                 resolve_core_path(g_systems[sel_sys].core, core_p, sizeof(core_p));
                 snprintf(g_save_name_override, sizeof(g_save_name_override), "%s", active_m3u_name);
-                /* Disc 1 launches the .m3u itself (preserves full multi-disc swapping in core) */
-                const char *target = (sel_disc == 0) ? active_m3u_path : disc_paths[sel_disc];
-                run_libretro_game(core_p, target);
+                /* Always launch via .m3u so in-game SWAP DISC works from any starting disc */
+                g_initial_disc_index = sel_disc;
+                run_libretro_game(core_p, active_m3u_path);
+                g_initial_disc_index = 0;
                 g_save_name_override[0] = '\0';
                 mode = MODE_ROMS;
             }
@@ -1518,7 +1752,11 @@ int main(int argc, char **argv) {
             if (toggle) {
                 switch (sel_set) {
                     case 0: g_cfg.aspect_full   = !g_cfg.aspect_full;   save_settings(); break;
-                    case 1: g_cfg.video_smooth  = !g_cfg.video_smooth;  save_settings(); break;
+                    case 1:
+                        if (lf && !prev_lf) g_cfg.video_smooth = (g_cfg.video_smooth + 2) % 3;
+                        else                g_cfg.video_smooth = (g_cfg.video_smooth + 1) % 3;
+                        save_settings();
+                        break;
                     case 2: g_cfg.audio_enabled = !g_cfg.audio_enabled; save_settings(); break;
                     case 3: g_cfg.cpu_perf      = !g_cfg.cpu_perf;      apply_cpu_governor(); save_settings(); break;
                     case 4: g_cfg.usb_log       = !g_cfg.usb_log;       save_settings(); break;
@@ -1660,9 +1898,9 @@ int main(int argc, char **argv) {
                 "BACK TO MENU"
             };
             const char *vals[6] = {
-                g_cfg.aspect_full   ? "FULL 16:9"   : "AUTO",
-                g_cfg.video_smooth  ? "LINEAR"      : "NEAREST",
-                g_cfg.audio_enabled ? "ON"          : "OFF",
+                g_cfg.aspect_full   ? "FULL 16:9" : "AUTO",
+                g_cfg.video_smooth == 0 ? "NEAREST" : (g_cfg.video_smooth == 1 ? "SHARP BILINEAR" : "LINEAR"),
+                g_cfg.audio_enabled ? "ON"        : "OFF",
                 g_cfg.cpu_perf      ? "PERFORMANCE" : "ONDEMAND",
                 g_cfg.usb_log       ? "ON"          : "OFF",
                 ""
@@ -1706,7 +1944,7 @@ int main(int argc, char **argv) {
             bx += draw_pill(bx, 337, "B", COL_BG, COL_TEXT) + 4;
             draw_text(bx, 340, "SAVE+BACK", COL_MUTED, 1);
         }
-        draw_text(516, 340, "START+SEL: MENU", COL_MUTED, 1);
+        draw_text(548, 340, "HOME: MENU", COL_MUTED, 1);
 
         present_rgba(g_ui_fb, 640, 360);
         SDL_Delay(16);
