@@ -43,6 +43,7 @@ typedef struct {
 #define RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE  17
 #define RETRO_ENVIRONMENT_GET_LOG_INTERFACE    27
 #define RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY   31
+#define RETRO_ENVIRONMENT_SET_GEOMETRY         37
 #define RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER 56
 #define RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK 62
 
@@ -912,6 +913,18 @@ static bool retro_env_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
             if (data) *(bool *)data = false;
             return true;
+        case RETRO_ENVIRONMENT_SET_GEOMETRY:
+            if (data) {
+                const struct retro_game_geometry *geom = (const struct retro_game_geometry *)data;
+                if (geom->aspect_ratio > 0.1f) {
+                    g_game_aspect = geom->aspect_ratio;
+                } else if (geom->base_height > 0) {
+                    g_game_aspect = (float)geom->base_width / (float)geom->base_height;
+                }
+                fprintf(stderr, "SET_GEOMETRY: %ux%u ar=%.3f\n",
+                        geom->base_width, geom->base_height, g_game_aspect);
+            }
+            return true;
         case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
             if (data)
                 g_aud_status_cb = ((struct retro_audio_buffer_status_callback *)data)->callback;
@@ -1000,6 +1013,18 @@ static bool retro_env_cb(unsigned cmd, void *data) {
                         { "mame2003-plus_skip_disclaimer",    "enabled" },
                         { "mame2003-plus_skip_warnings",      "enabled" },
                         { "mame2003-plus_input_interface",    "simultaneous" },
+
+                        /* EDuke32 (Duke Nukem 3D) — Authentic 320x200 4:3 */
+                        { "eduke32_resolution",                "320x200" },
+                        { "eduke32_freeaim",                   "enabled" },
+
+                        /* VoidSW (Shadow Warrior) — Authentic 320x200 4:3 */
+                        { "voidsw_resolution",                 "320x200" },
+                        { "voidsw_freeaim",                    "enabled" },
+
+                        /* NBlood (Blood) — Authentic 320x200 4:3 */
+                        { "nblood_resolution",                 "320x200" },
+                        { "nblood_freeaim",                    "enabled" },
 
                         /* PrBoom (Doom / Heretic / Hexen) — Classic 320x200 */
                         { "prboom-renderer",                   "software" },
@@ -1878,6 +1903,17 @@ static int cmp_rom_entries(const void *a, const void *b) {
 
 static const char *core_for_rom(const system_def_t *sys, const char *rom_name) {
     if (strcmp(sys->id, "ports") != 0) return sys->core;
+    if (has_ext_ci(rom_name, "rff") || strcasestr(rom_name, "blood"))
+        return "nblood_libretro.so";
+    if (has_ext_ci(rom_name, "grp")) {
+        if (strcasestr(rom_name, "sw") || strcasestr(rom_name, "shadow"))
+            return "voidsw_libretro.so";
+        return "eduke32_libretro.so";
+    }
+    if (strcasestr(rom_name, "shadow") || strcasestr(rom_name, "voidsw"))
+        return "voidsw_libretro.so";
+    if (strcasestr(rom_name, "duke3d") || strcasestr(rom_name, "eduke"))
+        return "eduke32_libretro.so";
     if (has_ext_ci(rom_name, "wad") || strcasestr(rom_name, "doom") ||
         strcasestr(rom_name, "heretic") || strcasestr(rom_name, "hexen") ||
         strcasestr(rom_name, "prboom"))
@@ -1909,13 +1945,22 @@ static bool find_port_entry_in_dir(const char *dir, char *out_path, size_t out_s
         if (len < 0 || (size_t)len >= sizeof(full)) continue;
         if (stat(full, &st) != 0) continue;
         if (S_ISREG(st.st_mode)) {
-            if (strcasecmp(de->d_name, "pak0.pak") == 0 ||
-                strcasecmp(de->d_name, "pak0.pk3") == 0) {
+            if (strcasecmp(de->d_name, "vacation.grp") == 0 ||
+                strcasecmp(de->d_name, "nwinter.grp") == 0 ||
+                strcasecmp(de->d_name, "dukedc.grp") == 0 ||
+                strcasecmp(de->d_name, "pak0.pak") == 0 ||
+                strcasecmp(de->d_name, "pak0.pk3") == 0 ||
+                strcasecmp(de->d_name, "sw.grp") == 0 ||
+                strcasecmp(de->d_name, "blood.rff") == 0) {
                 snprintf(out_path, out_sz, "%s", full);
                 closedir(d);
                 return true;
             }
-            if (!fallback[0] && (has_ext_ci(de->d_name, "wad") ||
+            if (strcasecmp(de->d_name, "duke3d.grp") == 0) {
+                snprintf(fallback, sizeof(fallback), "%s", full);
+            } else if (!fallback[0] && (has_ext_ci(de->d_name, "wad") ||
+                                 has_ext_ci(de->d_name, "grp") ||
+                                 has_ext_ci(de->d_name, "rff") ||
                                  has_ext_ci(de->d_name, "pak") ||
                                  has_ext_ci(de->d_name, "pk3"))) {
                 snprintf(fallback, sizeof(fallback), "%s", full);
@@ -2206,9 +2251,8 @@ int main(int argc, char **argv) {
                 int idx = vis_sys[0];
                 draw_rrect(220, 94, 200, 156, COL_SEL);
                 draw_border(220, 94, 200, 156, COL_ACCENT);
-                draw_console_icon(320, 156, idx, COL_TEXT, COL_ACCENT);
-                draw_text_center(320, 204, g_systems[idx].name, COL_TEXT, 2);
-                draw_text_center(320, 226, g_systems[idx].core, COL_MUTED, 1);
+                draw_console_icon(320, 162, idx, COL_TEXT, COL_ACCENT);
+                draw_text_center(320, 212, g_systems[idx].name, COL_TEXT, 2);
                 draw_text_center(320, 290, "1 / 1", COL_MUTED, 1);
             } else {
                 /* GarlicOS-style horizontal carousel (only systems with games) */
@@ -2232,14 +2276,11 @@ int main(int argc, char **argv) {
 
                     draw_rrect(x, y, cw, ch, active ? COL_SEL : COL_PANEL);
                     draw_border(x, y, cw, ch, active ? COL_ACCENT : COL_BORDER);
-                    draw_console_icon(cx, cy - (active ? 16 : 10), idx,
+                    draw_console_icon(cx, cy - (active ? 10 : 8), idx,
                                       active ? COL_TEXT : COL_MUTED,
                                       active ? COL_ACCENT : COL_BORDER);
-                    draw_text_center(cx, cy + (active ? 32 : 24), g_systems[idx].name,
+                    draw_text_center(cx, cy + (active ? 38 : 26), g_systems[idx].name,
                                      active ? COL_TEXT : COL_MUTED, active ? 2 : 1);
-                    if (active) {
-                        draw_text_center(cx, cy + 54, g_systems[idx].core, COL_MUTED, 1);
-                    }
                 }
 
                 int total_w = vis_count * 12;
