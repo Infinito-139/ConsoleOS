@@ -61,7 +61,9 @@ struct retro_audio_buffer_status_callback {
 
 #define RETRO_DEVICE_JOYPAD 1
 #define RETRO_DEVICE_ANALOG 5
+#define RETRO_DEVICE_SUBCLASS(base, id) ((((id) + 1u) << 8) | (base))
 #define RETRO_DEVICE_INDEX_ANALOG_LEFT 0
+#define RETRO_DEVICE_INDEX_ANALOG_RIGHT 1
 #define RETRO_DEVICE_ID_ANALOG_X 0
 #define RETRO_DEVICE_ID_ANALOG_Y 1
 #define RETRO_DEVICE_ID_JOYPAD_B      0
@@ -76,6 +78,10 @@ struct retro_audio_buffer_status_callback {
 #define RETRO_DEVICE_ID_JOYPAD_X      9
 #define RETRO_DEVICE_ID_JOYPAD_L      10
 #define RETRO_DEVICE_ID_JOYPAD_R      11
+#define RETRO_DEVICE_ID_JOYPAD_L2     12
+#define RETRO_DEVICE_ID_JOYPAD_R2     13
+#define RETRO_DEVICE_ID_JOYPAD_L3     14
+#define RETRO_DEVICE_ID_JOYPAD_R3     15
 
 #define RETRO_MEMORY_SAVE_RAM 0
 
@@ -176,18 +182,20 @@ typedef struct {
 } system_def_t;
 
 static const system_def_t g_systems[] = {
-    { "n64",       "Nintendo 64",     "mupen64plus_libretro.so" },
-    { "psx",       "PlayStation 1",   "pcsx_rearmed_libretro.so" },
-    { "snes",      "Super Nintendo",  "snes9x2010_libretro.so" },
-    { "nes",       "Nintendo NES",    "nestopia_libretro.so" },
+    { "arcade",    "Arcade",          "mame2003_plus_libretro.so" },
+    { "atari2600", "Atari 2600",      "stella2014_libretro.so" },
+    { "gb",        "Game Boy",        "gambatte_libretro.so" },
     { "gba",       "Game Boy Adv",    "mgba_libretro.so" },
     { "gbc",       "Game Boy Color",  "gambatte_libretro.so" },
-    { "gb",        "Game Boy",        "gambatte_libretro.so" },
-    { "megadrive", "Mega Drive",      "picodrive_libretro.so" },
     { "sms",       "Master System",   "picodrive_libretro.so" },
+    { "megadrive", "Mega Drive",      "picodrive_libretro.so" },
+    { "n64",       "Nintendo 64",     "mupen64plus_libretro.so" },
+    { "nes",       "Nintendo NES",    "nestopia_libretro.so" },
+    { "psx",       "PlayStation 1",   "pcsx_rearmed_libretro.so" },
+    { "ports",     "Ports",           "prboom_libretro.so" },
     { "sega32x",   "Sega 32X",        "picodrive_libretro.so" },
     { "segacd",    "Sega CD",         "picodrive_libretro.so" },
-    { "atari2600", "Atari 2600",      "stella2014_libretro.so" },
+    { "snes",      "Super Nintendo",  "snes9x2010_libretro.so" },
 };
 static const int NUM_SYSTEMS = (int)(sizeof(g_systems) / sizeof(g_systems[0]));
 
@@ -280,6 +288,7 @@ static int g_pixel_fmt = RETRO_PIXEL_FORMAT_RGB565;
 static uint32_t g_conv_buf[1024 * 1024];
 static uint8_t g_pad_state[16];
 static int16_t g_analog_lx = 0, g_analog_ly = 0;
+static int16_t g_analog_rx = 0, g_analog_ry = 0;
 static bool g_quit_core = false;
 static bool g_pause_req = false;
 
@@ -576,6 +585,21 @@ static void draw_console_icon(int cx, int cy, int sys_idx, uint32_t fg, uint32_t
         draw_rrect(cx - 14, cy + 4, 28, 8, fg);
         draw_rect(cx - 2,  cy - 12, 4, 16, fg);
         draw_rect(cx - 10, cy + 1,  4, 3,  accent);
+    } else if (strcmp(id, "arcade") == 0) {
+        /* Classic Arcade cabinet */
+        draw_rrect(cx - 12, cy - 15, 24, 30, fg);
+        draw_rect(cx - 9,  cy - 12, 18, 4,  accent); /* marquee */
+        draw_rect(cx - 9,  cy - 6,  18, 10, COL_SEL); /* screen */
+        draw_rect(cx - 6,  cy + 6,  3,  5,  accent); /* stick */
+        draw_rect(cx + 2,  cy + 8,  3,  3,  accent); /* btn */
+        draw_rect(cx + 6,  cy + 7,  3,  3,  COL_SEL);
+    } else if (strcmp(id, "ports") == 0) {
+        /* FPS Crosshair for Doom / Quake ports */
+        draw_rrect(cx - 13, cy - 13, 26, 26, fg);
+        draw_rrect(cx - 9,  cy - 9,  18, 18, COL_SEL);
+        draw_rect(cx - 1,  cy - 15, 2,  30, accent);
+        draw_rect(cx - 15, cy - 1,  30, 2,  accent);
+        draw_rect(cx - 2,  cy - 2,  4,  4,  fg);
     } else {
         /* Sega cartridge */
         draw_rrect(cx - 16, cy - 11, 32, 22, fg);
@@ -790,10 +814,13 @@ static void poll_input(void) {
     if (k[SDL_SCANCODE_W])      g_pad_state[RETRO_DEVICE_ID_JOYPAD_R] = 1;
     if (k[SDL_SCANCODE_RETURN]) g_pad_state[RETRO_DEVICE_ID_JOYPAD_START] = 1;
     if (k[SDL_SCANCODE_RSHIFT]) g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
-    if (k[SDL_SCANCODE_ESCAPE]) g_pause_req = true;
+    static bool prev_home = false;
+    bool home_down = (k[SDL_SCANCODE_ESCAPE] != 0);
     if (g_pad) {
         g_analog_lx = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX);
         g_analog_ly = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY);
+        g_analog_rx = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_RIGHTX);
+        g_analog_ry = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_RIGHTY);
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_UP))    g_pad_state[RETRO_DEVICE_ID_JOYPAD_UP] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_DOWN] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_LEFT] = 1;
@@ -804,13 +831,21 @@ static void poll_input(void) {
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_Y))          g_pad_state[RETRO_DEVICE_ID_JOYPAD_X] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))  g_pad_state[RETRO_DEVICE_ID_JOYPAD_L] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) g_pad_state[RETRO_DEVICE_ID_JOYPAD_R] = 1;
+        if (SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000)  g_pad_state[RETRO_DEVICE_ID_JOYPAD_L2] = 1;
+        if (SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000) g_pad_state[RETRO_DEVICE_ID_JOYPAD_R2] = 1;
+        if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_LEFTSTICK))     g_pad_state[RETRO_DEVICE_ID_JOYPAD_L3] = 1;
+        if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK))    g_pad_state[RETRO_DEVICE_ID_JOYPAD_R3] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_START))      g_pad_state[RETRO_DEVICE_ID_JOYPAD_START] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_BACK))       g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT] = 1;
         if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_GUIDE))
-            g_pause_req = true;
+            home_down = true;
     } else {
         g_analog_lx = 0; g_analog_ly = 0;
+        g_analog_rx = 0; g_analog_ry = 0;
     }
+    if (home_down && !prev_home)
+        g_pause_req = true;
+    prev_home = home_down;
 }
 
 static bool retro_env_cb(unsigned cmd, void *data) {
@@ -957,6 +992,40 @@ static bool retro_env_cb(unsigned cmd, void *data) {
                         /* Atari 2600 (stella2014) — Accurate 2D */
                         { "stella2014_low_pass_filter",        "disabled" },
                         { "stella2014_mix_frames",             "disabled" },
+
+                        /* MAME 2003-Plus (Arcade) — Skip nag / warning screens */
+                        { "mame2003-plus_skip_disclaimer",    "enabled" },
+                        { "mame2003-plus_skip_warnings",      "enabled" },
+
+                        /* PrBoom (Doom / Heretic / Hexen) — Classic 320x200 */
+                        { "prboom-renderer",                   "software" },
+                        { "prboom-resolution",                 "320x200" },
+                        { "prboom-sound_samplerate",           "44100" },
+                        { "prboom-find_recursive_on",          "enabled" },
+
+                        /* TyrQuake (Quake 1) — Classic 320x200 */
+                        { "tyrquake_renderer",                 "software" },
+                        { "tyrquake_resolution",               "320x200" },
+                        { "tyrquake_framerate",                "60" },
+                        { "tyrquake_sound_samplerate",         "44100" },
+
+                        /* VitaQuake2 (Quake 2) — 240p Balanced GLES2 */
+                        { "vitaquakeii_renderer",              "opengl" },
+                        { "vitaquakeii_resolution",            "320x240" },
+                        { "vitaquakeii_framerate",             "60" },
+                        { "vitaquakeii_sound_samplerate",      "44100" },
+                        { "vitaquakeii_sw_colored_lighting",   "disabled" },
+                        { "vitaquakeii_sw_dithered_filtering", "disabled" },
+                        { "vitaquakeii_gl_texture_filtering",  "nearest" },
+
+                        /* VitaQuake3 (Quake 3) — 480p Balanced GLES2 */
+                        { "vitaquakeiii_renderer",             "auto" },
+                        { "vitaquakeiii_resolution",           "640x480" },
+                        { "vitaquakeiii_framerate",            "60" },
+                        { "vitaquakeiii_audio_samplerate",     "44100" },
+                        { "vitaquakeiii_shadows",              "disabled" },
+                        { "vitaquakeiii_dynamic_lights",       "disabled" },
+                        { "vitaquakeiii_filter",               "nearest" },
                     };
                     for (size_t i = 0; i < sizeof(k_overrides) / sizeof(k_overrides[0]); i++) {
                         if (strcmp(var->key, k_overrides[i].k) == 0) {
@@ -1079,9 +1148,14 @@ static void retro_audio_cb(int16_t l, int16_t r) {
 
 static int16_t retro_input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port != 0) return 0;
-    if (device == RETRO_DEVICE_ANALOG && index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
-        if (id == RETRO_DEVICE_ID_ANALOG_X) return g_analog_lx;
-        if (id == RETRO_DEVICE_ID_ANALOG_Y) return g_analog_ly;
+    if (device == RETRO_DEVICE_ANALOG) {
+        if (index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
+            if (id == RETRO_DEVICE_ID_ANALOG_X) return g_analog_lx;
+            if (id == RETRO_DEVICE_ID_ANALOG_Y) return g_analog_ly;
+        } else if (index == RETRO_DEVICE_INDEX_ANALOG_RIGHT) {
+            if (id == RETRO_DEVICE_ID_ANALOG_X) return g_analog_rx;
+            if (id == RETRO_DEVICE_ID_ANALOG_Y) return g_analog_ry;
+        }
         return 0;
     }
     if (device != RETRO_DEVICE_JOYPAD || id >= 16) return 0;
@@ -1392,6 +1466,7 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     void (*r_unload)(void) = dlsym(h, "retro_unload_game");
     void (*r_run)(void) = dlsym(h, "retro_run");
     void (*r_reset)(void) = dlsym(h, "retro_reset");
+    void (*r_set_port_dev)(unsigned, unsigned) = dlsym(h, "retro_set_controller_port_device");
     void *(*r_mem)(unsigned) = dlsym(h, "retro_get_memory_data");
     size_t (*r_memsz)(unsigned) = dlsym(h, "retro_get_memory_size");
 
@@ -1417,7 +1492,7 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     char effective_rom[PATH_MAX_LEN];
     const char *load_path = rom_path;
     bool used_zip = false;
-    if (has_ext_ci(rom_path, "zip")) {
+    if (has_ext_ci(rom_path, "zip") && !sinfo.block_extract && !strstr(core_path, "mame")) {
         if (extract_zip_rom(rom_path, sinfo.valid_extensions, effective_rom, sizeof(effective_rom))) {
             load_path = effective_rom;
             used_zip = true;
@@ -1446,6 +1521,12 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     }
 
     if (r_load(&gi)) {
+        if (r_set_port_dev) {
+            if (strstr(core_path, "tyrquake"))
+                r_set_port_dev(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2)); /* RETRO_DEVICE_MODERN (dual-analog FPS) */
+            else if (strstr(core_path, "vitaquake"))
+                r_set_port_dev(0, RETRO_DEVICE_ANALOG);
+        }
         if (g_initial_disc_index > 0) {
             swap_to_disc((unsigned)g_initial_disc_index);
             g_initial_disc_index = 0;
@@ -1539,6 +1620,12 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
             }
             r_run();
             g_run_calls++;
+            /* TyrQuake runs quake.rc/default.cfg (unbindall) on the first frame, wiping binds set before r_run(). */
+            if (g_run_calls == 2 && r_set_port_dev && strstr(core_path, "tyrquake")) {
+                r_set_port_dev(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2));
+                fprintf(stderr, "tyrquake: applied RETRO_DEVICE_MODERN (0x%x) binds after frame 2\n",
+                        RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2));
+            }
             if (g_run_calls == 30 || g_run_calls == 180) {
                 double el = (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq;
                 double mfps = el > 0.001 ? (double)g_run_calls / el : 0.0;
@@ -1694,7 +1781,9 @@ static bool name_in_list_ci(const char *name, char list[][256], int count) {
     return false;
 }
 
-static int scan_roms_dir(const char *dirpath, bool is_usb, rom_entry_t *out, int count) {
+static bool find_port_entry_in_dir(const char *dir, char *out_path, size_t out_sz, int depth);
+
+static int scan_roms_dir(const char *dirpath, bool is_usb, bool is_ports, rom_entry_t *out, int count) {
     DIR *d = opendir(dirpath);
     if (!d) return count;
 
@@ -1718,7 +1807,7 @@ static int scan_roms_dir(const char *dirpath, bool is_usb, rom_entry_t *out, int
     }
     rewinddir(d);
 
-    /* Second pass: add ROMs, skipping discs that belong to an .m3u */
+    /* Second pass: add ROMs (and game subfolders for Ports) */
     while ((de = readdir(d)) && count < MAX_ROMS) {
         if (de->d_name[0] == '.') continue;
         if (!has_ext_ci(de->d_name, "m3u") && name_in_list_ci(de->d_name, hidden_discs, num_hidden))
@@ -1727,11 +1816,21 @@ static int scan_roms_dir(const char *dirpath, bool is_usb, rom_entry_t *out, int
         struct stat st;
         int len = snprintf(full, sizeof(full), "%s/%s", dirpath, de->d_name);
         if (len < 0 || (size_t)len >= sizeof(full)) continue;
-        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        snprintf(out[count].name, sizeof(out[count].name), "%s", de->d_name);
-        snprintf(out[count].path, sizeof(out[count].path), "%s", full);
-        out[count].is_usb = is_usb;
-        count++;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            snprintf(out[count].name, sizeof(out[count].name), "%s", de->d_name);
+            snprintf(out[count].path, sizeof(out[count].path), "%s", full);
+            out[count].is_usb = is_usb;
+            count++;
+        } else if (is_ports && S_ISDIR(st.st_mode)) {
+            char entry[PATH_MAX_LEN];
+            if (find_port_entry_in_dir(full, entry, sizeof(entry), 0)) {
+                snprintf(out[count].name, sizeof(out[count].name), "%s", de->d_name);
+                snprintf(out[count].path, sizeof(out[count].path), "%s", entry);
+                out[count].is_usb = is_usb;
+                count++;
+            }
+        }
     }
     closedir(d);
     return count;
@@ -1743,19 +1842,132 @@ static int cmp_rom_entries(const void *a, const void *b) {
     return strcasecmp(ra->name, rb->name);
 }
 
+static const char *core_for_rom(const system_def_t *sys, const char *rom_name) {
+    if (strcmp(sys->id, "ports") != 0) return sys->core;
+    if (has_ext_ci(rom_name, "wad") || strcasestr(rom_name, "doom") ||
+        strcasestr(rom_name, "heretic") || strcasestr(rom_name, "hexen") ||
+        strcasestr(rom_name, "prboom"))
+        return "prboom_libretro.so";
+    if (has_ext_ci(rom_name, "pk3") || strcasestr(rom_name, "quake3") ||
+        strcasestr(rom_name, "q3") || strcasestr(rom_name, "baseq3"))
+        return "vitaquake3_libretro.so";
+    if (strcasestr(rom_name, "quake2") || strcasestr(rom_name, "q2") ||
+        strcasestr(rom_name, "baseq2"))
+        return "vitaquake2_libretro.so";
+    return "tyrquake_libretro.so";
+}
+
+/* Find launch file inside a Ports game subfolder (handles pak0.pak, id1/pak0.pak, baseq2/pak0.pak, baseq3/pak0.pk3, *.wad) */
+static bool find_port_entry_in_dir(const char *dir, char *out_path, size_t out_sz, int depth) {
+    if (depth > 2) return false;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    struct dirent *de;
+    char fallback[PATH_MAX_LEN] = "";
+    char subdirs[16][PATH_MAX_LEN];
+    int nsub = 0;
+
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char full[PATH_MAX_LEN];
+        struct stat st;
+        int len = snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        if (len < 0 || (size_t)len >= sizeof(full)) continue;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            if (strcasecmp(de->d_name, "pak0.pak") == 0 ||
+                strcasecmp(de->d_name, "pak0.pk3") == 0) {
+                snprintf(out_path, out_sz, "%s", full);
+                closedir(d);
+                return true;
+            }
+            if (!fallback[0] && (has_ext_ci(de->d_name, "wad") ||
+                                 has_ext_ci(de->d_name, "pak") ||
+                                 has_ext_ci(de->d_name, "pk3"))) {
+                snprintf(fallback, sizeof(fallback), "%s", full);
+            }
+        } else if (S_ISDIR(st.st_mode) && nsub < 16) {
+            snprintf(subdirs[nsub++], PATH_MAX_LEN, "%s", full);
+        }
+    }
+    closedir(d);
+    if (fallback[0]) {
+        snprintf(out_path, out_sz, "%s", fallback);
+        return true;
+    }
+    for (int i = 0; i < nsub; i++) {
+        if (find_port_entry_in_dir(subdirs[i], out_path, out_sz, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static bool has_any_rom_in_dir(const char *dirpath, bool is_ports) {
+    DIR *d = opendir(dirpath);
+    if (!d) return false;
+    struct dirent *de;
+    bool found = false;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char full[PATH_MAX_LEN];
+        struct stat st;
+        int len = snprintf(full, sizeof(full), "%s/%s", dirpath, de->d_name);
+        if (len <= 0 || (size_t)len >= sizeof(full)) continue;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            found = true;
+            break;
+        }
+        if (is_ports && S_ISDIR(st.st_mode)) {
+            char dummy[PATH_MAX_LEN];
+            if (find_port_entry_in_dir(full, dummy, sizeof(dummy), 0)) {
+                found = true;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static int build_visible_systems(int out_idx[NUM_SYSTEMS]) {
+    char usb[MAX_USB_DRIVES][64];
+    int nu = list_usb_drives(usb);
+    char dirpath[PATH_MAX_LEN];
+    int count = 0;
+    for (int s = 0; s < NUM_SYSTEMS; s++) {
+        bool has = false;
+        const char *id = g_systems[s].id;
+        bool is_ports = (strcmp(id, "ports") == 0);
+        for (int i = 0; i < nu && !has; i++) {
+            snprintf(dirpath, sizeof(dirpath), MEDIA_DIR "/%s/roms/%s", usb[i], id);
+            if (has_any_rom_in_dir(dirpath, is_ports)) { has = true; break; }
+            snprintf(dirpath, sizeof(dirpath), MEDIA_DIR "/%s/%s", usb[i], id);
+            if (has_any_rom_in_dir(dirpath, is_ports)) { has = true; break; }
+        }
+        if (!has) {
+            snprintf(dirpath, sizeof(dirpath), DATA_DIR "/roms/%s", id);
+            if (has_any_rom_in_dir(dirpath, is_ports)) has = true;
+        }
+        if (has) out_idx[count++] = s;
+    }
+    return count;
+}
+
 static int scan_roms(const char *sys_id, rom_entry_t *out) {
     int n = 0;
+    bool is_ports = (strcmp(sys_id, "ports") == 0);
     char dirpath[PATH_MAX_LEN];
     char usb[MAX_USB_DRIVES][64];
     int nu = list_usb_drives(usb);
     for (int i = 0; i < nu; i++) {
         snprintf(dirpath, sizeof(dirpath), MEDIA_DIR "/%s/roms/%s", usb[i], sys_id);
-        n = scan_roms_dir(dirpath, true, out, n);
+        n = scan_roms_dir(dirpath, true, is_ports, out, n);
         snprintf(dirpath, sizeof(dirpath), MEDIA_DIR "/%s/%s", usb[i], sys_id);
-        n = scan_roms_dir(dirpath, true, out, n);
+        n = scan_roms_dir(dirpath, true, is_ports, out, n);
     }
     snprintf(dirpath, sizeof(dirpath), DATA_DIR "/roms/%s", sys_id);
-    n = scan_roms_dir(dirpath, false, out, n);
+    n = scan_roms_dir(dirpath, false, is_ports, out, n);
     if (n > 1) qsort(out, (size_t)n, sizeof(rom_entry_t), cmp_rom_entries);
     return n;
 }
@@ -1795,12 +2007,14 @@ int main(int argc, char **argv) {
     enum { MODE_SYSTEMS = 0, MODE_ROMS = 1, MODE_SETTINGS = 2, MODE_DISCS = 3 };
     int mode = MODE_SYSTEMS;
     int sel_sys = 0, sel_rom = 0, sel_set = 0, sel_disc = 0, rom_count = 0, disc_count = 0;
+    int vis_sys[NUM_SYSTEMS];
+    int vis_count = 0;
+    int prev_usb_count = -1;
     static char disc_names[16][256];
     static char disc_paths[16][PATH_MAX_LEN];
     static char active_m3u_path[PATH_MAX_LEN];
     static char active_m3u_name[256];
     const int NUM_SETTINGS = 7;
-    const int TOTAL_MAIN_ITEMS = NUM_SYSTEMS + 1; /* +1 for SETTINGS */
     static rom_entry_t roms[MAX_ROMS];
     char usb_drives[MAX_USB_DRIVES][64];
     int usb_count = 0;
@@ -1808,8 +2022,14 @@ int main(int argc, char **argv) {
     uint8_t prev_up = 0, prev_dn = 0, prev_lf = 0, prev_rt = 0, prev_ok = 0, prev_bk = 0;
 
     while (1) {
-        if ((usb_poll_tick++ % 60) == 0)
+        if ((usb_poll_tick++ % 60) == 0) {
             usb_count = list_usb_drives(usb_drives);
+            if (usb_count != prev_usb_count) {
+                prev_usb_count = usb_count;
+                vis_count = build_visible_systems(vis_sys);
+                if (sel_sys >= vis_count) sel_sys = vis_count > 0 ? vis_count - 1 : 0;
+            }
+        }
         static int cached_temp = 0;
         if ((usb_poll_tick % 120) == 1)
             cached_temp = read_cpu_temp_c();
@@ -1831,21 +2051,19 @@ int main(int argc, char **argv) {
             continue;
         }
         if (mode == MODE_SYSTEMS) {
-            if ((lf && !prev_lf) || (up && !prev_up))
-                sel_sys = (sel_sys + TOTAL_MAIN_ITEMS - 1) % TOTAL_MAIN_ITEMS;
-            if ((rt && !prev_rt) || (dn && !prev_dn))
-                sel_sys = (sel_sys + 1) % TOTAL_MAIN_ITEMS;
-            if (sl && !prev_sl) { sel_set = 0; mode = MODE_SETTINGS; }
-            if (ok && !prev_ok) {
-                if (sel_sys == NUM_SYSTEMS) {
-                    sel_set = 0;
-                    mode = MODE_SETTINGS;
-                } else {
-                    rom_count = scan_roms(g_systems[sel_sys].id, roms);
+            if (vis_count > 0) {
+                if ((lf && !prev_lf) || (up && !prev_up))
+                    sel_sys = (sel_sys + vis_count - 1) % vis_count;
+                if ((rt && !prev_rt) || (dn && !prev_dn))
+                    sel_sys = (sel_sys + 1) % vis_count;
+                if (ok && !prev_ok) {
+                    int real_idx = vis_sys[sel_sys];
+                    rom_count = scan_roms(g_systems[real_idx].id, roms);
                     sel_rom = 0;
                     mode = MODE_ROMS;
                 }
             }
+            if (sl && !prev_sl) { sel_set = 0; mode = MODE_SETTINGS; }
         } else if (mode == MODE_ROMS) {
             if (bk && !prev_bk) mode = MODE_SYSTEMS;
             if (rom_count > 0) {
@@ -1854,6 +2072,8 @@ int main(int argc, char **argv) {
                 if (lf && !prev_lf) sel_rom = (sel_rom >= 10) ? sel_rom - 10 : 0;
                 if (rt && !prev_rt) sel_rom = (sel_rom + 10 < rom_count) ? sel_rom + 10 : rom_count - 1;
                 if (ok && !prev_ok) {
+                    int real_idx = vis_sys[sel_sys];
+                    const char *cname = core_for_rom(&g_systems[real_idx], roms[sel_rom].path);
                     if (has_ext_ci(roms[sel_rom].name, "m3u")) {
                         disc_count = parse_m3u_discs(roms[sel_rom].path, disc_names, disc_paths, 16);
                         snprintf(active_m3u_path, sizeof(active_m3u_path), "%s", roms[sel_rom].path);
@@ -1864,13 +2084,13 @@ int main(int argc, char **argv) {
                         } else {
                             g_save_name_override[0] = '\0';
                             char core_p[PATH_MAX_LEN];
-                            resolve_core_path(g_systems[sel_sys].core, core_p, sizeof(core_p));
+                            resolve_core_path(cname, core_p, sizeof(core_p));
                             run_libretro_game(core_p, roms[sel_rom].path);
                         }
                     } else {
                         g_save_name_override[0] = '\0';
                         char core_p[PATH_MAX_LEN];
-                        resolve_core_path(g_systems[sel_sys].core, core_p, sizeof(core_p));
+                        resolve_core_path(cname, core_p, sizeof(core_p));
                         run_libretro_game(core_p, roms[sel_rom].path);
                     }
                 }
@@ -1880,8 +2100,9 @@ int main(int argc, char **argv) {
             if (up && !prev_up) sel_disc = (sel_disc + disc_count - 1) % disc_count;
             if (dn && !prev_dn) sel_disc = (sel_disc + 1) % disc_count;
             if (ok && !prev_ok) {
+                int real_idx = vis_sys[sel_sys];
                 char core_p[PATH_MAX_LEN];
-                resolve_core_path(g_systems[sel_sys].core, core_p, sizeof(core_p));
+                resolve_core_path(g_systems[real_idx].core, core_p, sizeof(core_p));
                 snprintf(g_save_name_override, sizeof(g_save_name_override), "%s", active_m3u_name);
                 /* Always launch via .m3u so in-game SWAP DISC works from any starting disc */
                 g_initial_disc_index = sel_disc;
@@ -1920,7 +2141,7 @@ int main(int argc, char **argv) {
         draw_rect(0, 0, 640, 34, COL_BAR);
         draw_rect(0, 34, 640, 1, COL_BORDER);
         const char *title = (mode == MODE_SYSTEMS) ? "CONSOLEOS"
-                          : (mode == MODE_ROMS)    ? g_systems[sel_sys].name
+                          : (mode == MODE_ROMS && vis_count > 0) ? g_systems[vis_sys[sel_sys]].name
                           : (mode == MODE_DISCS)   ? "SELECT DISC"
                           :                          "SETTINGS";
         draw_text(18, 10, title, COL_TEXT, 2);
@@ -1942,50 +2163,61 @@ int main(int argc, char **argv) {
         }
 
         if (mode == MODE_SYSTEMS) {
-            /* GarlicOS-style horizontal 3-card carousel */
-            int prev_i = (sel_sys + TOTAL_MAIN_ITEMS - 1) % TOTAL_MAIN_ITEMS;
-            int next_i = (sel_sys + 1) % TOTAL_MAIN_ITEMS;
-            int idxs[3] = { prev_i, sel_sys, next_i };
-            int cxs[3]  = { 116, 320, 524 };
+            if (vis_count == 0) {
+                draw_rrect(130, 128, 380, 90, COL_PANEL);
+                draw_border(130, 128, 380, 90, COL_BORDER);
+                draw_text_center(320, 152, "NO GAMES FOUND", COL_TEXT, 2);
+                draw_text_center(320, 184, "INSERT USB DRIVE OR COPY TO /DATA/ROMS/", COL_MUTED, 1);
+            } else if (vis_count == 1) {
+                int idx = vis_sys[0];
+                draw_rrect(220, 94, 200, 156, COL_SEL);
+                draw_border(220, 94, 200, 156, COL_ACCENT);
+                draw_console_icon(320, 156, idx, COL_TEXT, COL_ACCENT);
+                draw_text_center(320, 204, g_systems[idx].name, COL_TEXT, 2);
+                draw_text_center(320, 226, g_systems[idx].core, COL_MUTED, 1);
+                draw_text_center(320, 290, "1 / 1", COL_MUTED, 1);
+            } else {
+                /* GarlicOS-style horizontal carousel (only systems with games) */
+                int slots = (vis_count >= 3) ? 3 : 2;
+                int prev_i = (sel_sys + vis_count - 1) % vis_count;
+                int next_i = (sel_sys + 1) % vis_count;
+                int idxs3[3] = { vis_sys[prev_i], vis_sys[sel_sys], vis_sys[next_i] };
+                int cxs3[3]  = { 116, 320, 524 };
+                int idxs2[2] = { vis_sys[sel_sys], vis_sys[next_i] };
+                int cxs2[2]  = { 220, 440 };
 
-            for (int s = 0; s < 3; s++) {
-                int idx = idxs[s];
-                bool active = (s == 1);
-                int cw = active ? 200 : 148;
-                int ch = active ? 156 : 114;
-                int cx = cxs[s];
-                int cy = 172;
-                int x = cx - cw / 2;
-                int y = cy - ch / 2;
+                for (int s = 0; s < slots; s++) {
+                    int idx = (slots == 3) ? idxs3[s] : idxs2[s];
+                    bool active = (slots == 3) ? (s == 1) : (s == 0);
+                    int cw = active ? 200 : 148;
+                    int ch = active ? 156 : 114;
+                    int cx = (slots == 3) ? cxs3[s] : cxs2[s];
+                    int cy = 172;
+                    int x = cx - cw / 2;
+                    int y = cy - ch / 2;
 
-                draw_rrect(x, y, cw, ch, active ? COL_SEL : COL_PANEL);
-                draw_border(x, y, cw, ch, active ? COL_ACCENT : COL_BORDER);
-
-                uint32_t icon_fg = active ? COL_TEXT : COL_MUTED;
-                uint32_t icon_ac = active ? COL_ACCENT : COL_BORDER;
-                draw_console_icon(cx, cy - (active ? 16 : 10), idx, icon_fg, icon_ac);
-
-                const char *lbl = (idx == NUM_SYSTEMS) ? "SETTINGS" : g_systems[idx].name;
-                draw_text_center(cx, cy + (active ? 32 : 24), lbl, active ? COL_TEXT : COL_MUTED, active ? 2 : 1);
-
-                if (active) {
-                    const char *sub = (idx == NUM_SYSTEMS) ? "SYSTEM CONFIG" : g_systems[idx].core;
-                    draw_text_center(cx, cy + 54, sub, COL_MUTED, 1);
+                    draw_rrect(x, y, cw, ch, active ? COL_SEL : COL_PANEL);
+                    draw_border(x, y, cw, ch, active ? COL_ACCENT : COL_BORDER);
+                    draw_console_icon(cx, cy - (active ? 16 : 10), idx,
+                                      active ? COL_TEXT : COL_MUTED,
+                                      active ? COL_ACCENT : COL_BORDER);
+                    draw_text_center(cx, cy + (active ? 32 : 24), g_systems[idx].name,
+                                     active ? COL_TEXT : COL_MUTED, active ? 2 : 1);
+                    if (active) {
+                        draw_text_center(cx, cy + 54, g_systems[idx].core, COL_MUTED, 1);
+                    }
                 }
-            }
 
-            /* Carousel indicator dots */
-            int total_w = TOTAL_MAIN_ITEMS * 12;
-            int dx0 = 320 - total_w / 2;
-            for (int i = 0; i < TOTAL_MAIN_ITEMS; i++) {
-                draw_rrect(dx0 + i * 12, 276, (i == sel_sys) ? 8 : 4, 4,
-                           (i == sel_sys) ? COL_ACCENT : COL_BORDER);
+                int total_w = vis_count * 12;
+                int dx0 = 320 - total_w / 2;
+                for (int i = 0; i < vis_count; i++) {
+                    draw_rrect(dx0 + i * 12, 276, (i == sel_sys) ? 8 : 4, 4,
+                               (i == sel_sys) ? COL_ACCENT : COL_BORDER);
+                }
+                char cnt[24];
+                snprintf(cnt, sizeof(cnt), "%d / %d", sel_sys + 1, vis_count);
+                draw_text_center(320, 290, cnt, COL_MUTED, 1);
             }
-
-            /* Counter */
-            char cnt[24];
-            snprintf(cnt, sizeof(cnt), "%d / %d", sel_sys + 1, TOTAL_MAIN_ITEMS);
-            draw_text_center(320, 290, cnt, COL_MUTED, 1);
         } else if (mode == MODE_ROMS) {
             if (rom_count == 0) {
                 draw_rrect(160, 128, 320, 84, COL_PANEL);
