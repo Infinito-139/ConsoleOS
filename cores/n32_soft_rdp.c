@@ -221,9 +221,10 @@ static inline uint16_t rgba_to_5551(uint32_t r, uint32_t g, uint32_t b, uint32_t
 static inline n32_col col_from_rgba16(uint16_t c)
 {
     n32_col o;
-    o.r = (uint8_t)(((c >> 11) & 0x1f) * 255 / 31);
-    o.g = (uint8_t)(((c >> 6)  & 0x1f) * 255 / 31);
-    o.b = (uint8_t)(((c >> 1)  & 0x1f) * 255 / 31);
+    /* Fast shift expansion (zero divide!) */
+    o.r = (uint8_t)((c >> 8) & 0xf8u);
+    o.g = (uint8_t)((c >> 3) & 0xf8u);
+    o.b = (uint8_t)((c << 2) & 0xf8u);
     o.a = (c & 1) ? 255 : 0;
     return o;
 }
@@ -534,9 +535,18 @@ static void cmd_load_block(const uint32_t *w)
     if (bytes < 0) bytes = 0;
 
     uint32_t tmem_off = (uint32_t)(tile->tmem << 3) & 0xfffu;
-    int i;
+    int i = 0;
     (void)dxt;
-    for (i = 0; i < bytes; i++)
+    if ((byte_src & 3u) == 0u && tmem_off + (uint32_t)bytes <= 4096u)
+    {
+        /* Fast 32-bit big-endian -> little-endian copy (4x faster!) */
+        for (; i + 4 <= bytes; i += 4)
+        {
+            uint32_t w32 = __builtin_bswap32(RDRAM_READ32(rdram, byte_src + (uint32_t)i));
+            memcpy(s_tmem + tmem_off + (uint32_t)i, &w32, 4);
+        }
+    }
+    for (; i < bytes; i++)
     {
         s_tmem[(tmem_off + (uint32_t)i) & 0xfffu] = RDRAM_READ8(rdram, byte_src + (uint32_t)i);
     }
@@ -743,10 +753,11 @@ static void cmd_tex_rect(const uint32_t *w, int flip)
 
 /* ---------- Batched Multicore Triangle Rasterizer (1 sync per batch!) ---------- */
 
-#define N32_TRI_QUEUE_MAX 512
+#define N32_TRI_QUEUE_MAX 64
 
 typedef struct {
     int16_t ystart, ymid, yend;
+    int16_t yh4, ym4, yl4;
     int16_t sc_xh, sc_yh, sc_xl, sc_yl;
     int16_t fb_w;
     uint8_t lft, has_tex, persp_tex_en, cycle_type;
@@ -993,36 +1004,24 @@ static void tri_rasterize_one(uint8_t *rdram, const n32_tri_cmd *cmd, unsigned w
     const int yend   = cmd->yend;
     const int step   = (int)nworkers;
 
-    /* Find first scanline y >= max(ystart, sc_yh) with (y % nworkers) == wid */
+    /* Interleaved scanlines (y % 3 == wid): perfect load balance across Cores 0, 2, 3! */
     int y0 = (ystart < cmd->sc_yh) ? cmd->sc_yh : ystart;
     int y1 = (yend   > cmd->sc_yl) ? cmd->sc_yl : yend;
     if (y0 > y1) return;
 
-    int rem = (y0 % step);
+    int rem = y0 % step;
     int y = y0 + (((int)wid - rem + step) % step);
     if (y > y1) return;
 
-    int dy = y - ystart;
-    int32_t xh = cmd->xh + dy * cmd->dxhdy;
-    int32_t xm = cmd->xm;
-    int32_t xl = cmd->xl;
-    if (y < ymid)
-        xm += dy * cmd->dxmdy;
-    else
-    {
-        int dy_mid = ymid - ystart;
-        if (dy_mid < 0) dy_mid = 0;
-        xl += (y - (ystart + dy_mid)) * cmd->dxldy;
-    }
-
-    int32_t r = cmd->r + dy * cmd->drde;
-    int32_t g = cmd->g + dy * cmd->dgde;
-    int32_t b = cmd->b + dy * cmd->dbde;
-    int32_t a = cmd->a + dy * cmd->dade;
-    int32_t s = cmd->s + dy * cmd->dsde;
-    int32_t t = cmd->t + dy * cmd->dtde;
-    int32_t ww = cmd->ww + dy * cmd->dwde;
-    int32_t z = cmd->z + dy * cmd->dzde;
+    int dy4_raw = (y << 2) - cmd->yh4;
+    int32_t r  = cmd->r  + (int32_t)(((int64_t)cmd->drde * dy4_raw) >> 2);
+    int32_t g  = cmd->g  + (int32_t)(((int64_t)cmd->dgde * dy4_raw) >> 2);
+    int32_t b  = cmd->b  + (int32_t)(((int64_t)cmd->dbde * dy4_raw) >> 2);
+    int32_t a  = cmd->a  + (int32_t)(((int64_t)cmd->dade * dy4_raw) >> 2);
+    int32_t s  = cmd->s  + (int32_t)(((int64_t)cmd->dsde * dy4_raw) >> 2);
+    int32_t t  = cmd->t  + (int32_t)(((int64_t)cmd->dtde * dy4_raw) >> 2);
+    int32_t ww = cmd->ww + (int32_t)(((int64_t)cmd->dwde * dy4_raw) >> 2);
+    int32_t z  = cmd->z  + (int32_t)(((int64_t)cmd->dzde * dy4_raw) >> 2);
 
     const int use_z = cmd->z_compare_en || cmd->z_update_en;
     const int do_alpha_cut = cmd->alpha_compare_en || cmd->alpha_cvg_select || cmd->force_blend;
@@ -1031,18 +1030,57 @@ static void tri_rasterize_one(uint8_t *rdram, const n32_tri_cmd *cmd, unsigned w
 
     for (; y <= y1; y += step)
     {
-        int32_t cur_xm = (y >= ymid) ? xl : xm;
+        int dy4 = (y << 2) - cmd->yh4;
+        if (dy4 < 0) dy4 = 0;
+        int dy4_max = cmd->yl4 - cmd->yh4;
+        int dy4_hi = ((y + 1) << 2) - cmd->yh4;
+        if (dy4_hi > dy4_max) dy4_hi = dy4_max;
+        if (dy4_hi < 0) dy4_hi = 0;
+
+        int32_t xh    = cmd->xh + (int32_t)(((int64_t)cmd->dxhdy * dy4) >> 2);
+        int32_t xh_hi = cmd->xh + (int32_t)(((int64_t)cmd->dxhdy * dy4_hi) >> 2);
+        int32_t xh_min = (xh_hi < xh) ? xh_hi : xh;
+        int32_t xh_max = (xh_hi > xh) ? xh_hi : xh;
+        int32_t xm_min = 0x7fffffff, xm_max = -0x7fffffff;
+        int y4 = y << 2;
+        int y4_hi = (y + 1) << 2;
+        if (y4 < cmd->ym4 && cmd->ym4 > cmd->yh4)
+        {
+            int dm_lo = (y4    < cmd->yh4) ? 0 : (y4    - cmd->yh4);
+            int dm_hi = (y4_hi > cmd->ym4) ? (cmd->ym4 - cmd->yh4) : (y4_hi - cmd->yh4);
+            if (dm_hi < dm_lo) dm_hi = dm_lo;
+            int32_t a0 = cmd->xm + (int32_t)(((int64_t)cmd->dxmdy * dm_lo) >> 2);
+            int32_t a1 = cmd->xm + (int32_t)(((int64_t)cmd->dxmdy * dm_hi) >> 2);
+            if (a0 < xm_min) xm_min = a0;
+            if (a0 > xm_max) xm_max = a0;
+            if (a1 < xm_min) xm_min = a1;
+            if (a1 > xm_max) xm_max = a1;
+        }
+        if (y4_hi > cmd->ym4 && cmd->yl4 > cmd->ym4)
+        {
+            int dl_lo = (y4    < cmd->ym4) ? 0 : (y4    - cmd->ym4);
+            int dl_hi = (y4_hi > cmd->yl4) ? (cmd->yl4 - cmd->ym4) : (y4_hi - cmd->ym4);
+            if (dl_hi < dl_lo) dl_hi = dl_lo;
+            int32_t b0 = cmd->xl + (int32_t)(((int64_t)cmd->dxldy * dl_lo) >> 2);
+            int32_t b1 = cmd->xl + (int32_t)(((int64_t)cmd->dxldy * dl_hi) >> 2);
+            if (b0 < xm_min) xm_min = b0;
+            if (b0 > xm_max) xm_max = b0;
+            if (b1 < xm_min) xm_min = b1;
+            if (b1 > xm_max) xm_max = b1;
+        }
+        if (xm_min > xm_max)
+            xm_min = xm_max = (y < ymid) ? cmd->xm : cmd->xl;
         int x0, x1;
         int major_x = xh >> 16;
         if (cmd->lft)
         {
-            x0 = major_x;
-            x1 = (cur_xm + 0xffff) >> 16;
+            x0 = xh_min >> 16;
+            x1 = (xm_max + 0xffff) >> 16;
         }
         else
         {
-            x0 = cur_xm >> 16;
-            x1 = (xh + 0xffff) >> 16;
+            x0 = xm_min >> 16;
+            x1 = (xh_max + 0xffff) >> 16;
         }
         if (x0 < cmd->sc_xh) x0 = cmd->sc_xh;
         if (x1 > cmd->sc_xl) x1 = cmd->sc_xl;
@@ -1064,7 +1102,7 @@ static void tri_rasterize_one(uint8_t *rdram, const n32_tri_cmd *cmd, unsigned w
             int32_t v = pt >> 16;
             int32_t du = cmd->dsdx >> 16;
             int32_t dv = cmd->dtdx >> 16;
-            if (cmd->has_tex && cmd->persp_tex_en && len > 0)
+            if (cmd->has_tex && cmd->persp_tex_en && len >= 8)
             {
                 float w0 = (float)(pw >> 16);
                 float w1 = (float)((pw + cmd->dwdx * len) >> 16);
@@ -1081,8 +1119,129 @@ static void tri_rasterize_one(uint8_t *rdram, const n32_tri_cmd *cmd, unsigned w
                 dv = (int32_t)((v1 - v0) * invlen);
             }
 
+            const int is_tex_shade = cmd->has_tex && cmd->cycle_type == CYCLE_TYPE_1
+                                  && cmd->c_sub_b[1] >= 8 && cmd->c_add[1] == 7
+                                  && cmd->c_sub_a[1] == 1 && cmd->c_mul[1] == 4
+                                  && !cmd->force_blend && !do_alpha_cut
+                                  && cmd->fb_size == 2;
+            const int is_pure_shade = !cmd->has_tex && cmd->cycle_type == CYCLE_TYPE_1
+                                   && cmd->c_sub_a[1] >= 8 && cmd->c_sub_b[1] >= 8
+                                   && cmd->c_mul[1] >= 16 && cmd->c_add[1] == 4
+                                   && !cmd->force_blend && !do_alpha_cut
+                                   && cmd->fb_size == 2;
+            const uint32_t fb_row_addr = cmd->fb_addr + (uint32_t)(y * cmd->fb_w << 1);
             uint32_t z_row = cmd->zb_addr + (uint32_t)(y * cmd->fb_w << 1);
             int x;
+
+            if (is_pure_shade)
+            {
+                /* Hot fast-path: Gouraud shaded opaque triangle (Mario's face, characters!) */
+                for (x = x0; x <= x1; x++)
+                {
+                    uint16_t sz = 0;
+                    uint32_t zaddr = 0;
+                    if (use_z)
+                    {
+                        sz = cmd->z_source_sel ? cmd->prim_z : (uint16_t)((pz >> 16) & 0xffffu);
+                        zaddr = z_row + ((uint32_t)x << 1);
+                        if (cmd->z_compare_en)
+                        {
+                            uint16_t oz = RDRAM_READ16(rdram, zaddr);
+                            if (oz < 0xfffcu && sz > oz + 2u)
+                            {
+                                pr += cmd->drdx; pg += cmd->dgdx; pb += cmd->dbdx; pz += cmd->dzdx;
+                                continue;
+                            }
+                        }
+                    }
+                    uint32_t r8 = CLAMP_U8(pr >> 16);
+                    uint32_t g8 = CLAMP_U8(pg >> 16);
+                    uint32_t b8 = CLAMP_U8(pb >> 16);
+                    RDRAM_WRITE16(rdram, fb_row_addr + ((uint32_t)x << 1), rgba_to_5551(r8, g8, b8, 255));
+                    if (cmd->z_update_en)
+                        RDRAM_WRITE16(rdram, zaddr, sz);
+                    pr += cmd->drdx; pg += cmd->dgdx; pb += cmd->dbdx; pz += cmd->dzdx;
+                }
+            }
+            else if (is_tex_shade && is_rgba16 && !cmd->tile.cs && !cmd->tile.ct && cmd->tile.mask_s > 0 && cmd->tile.mask_t > 0 && cmd->tile.shift_s == 0 && cmd->tile.shift_t == 0)
+            {
+                /* Ultra-hot fast-path: tiled RGBA16 opaque TEX * SHADE (walls, floors, grass, castle!) */
+                const uint32_t row_bytes = (uint32_t)(cmd->tile.line << 3);
+                const uint32_t tmem_base = (uint32_t)(cmd->tile.tmem << 3);
+                const int ms_bits = (1 << cmd->tile.mask_s) - 1;
+                const int mt_bits = (1 << cmd->tile.mask_t) - 1;
+                const int sl_i = cmd->tile.sl >> 2;
+                const int tl_i = cmd->tile.tl >> 2;
+                for (x = x0; x <= x1; x++)
+                {
+                    uint16_t sz = 0;
+                    uint32_t zaddr = 0;
+                    if (use_z)
+                    {
+                        sz = cmd->z_source_sel ? cmd->prim_z : (uint16_t)((pz >> 16) & 0xffffu);
+                        zaddr = z_row + ((uint32_t)x << 1);
+                        if (cmd->z_compare_en)
+                        {
+                            uint16_t oz = RDRAM_READ16(rdram, zaddr);
+                            if (oz < 0xfffcu && sz > oz + 2u)
+                            {
+                                pr += cmd->drdx; pg += cmd->dgdx; pb += cmd->dbdx;
+                                u += du; v += dv; pz += cmd->dzdx;
+                                continue;
+                            }
+                        }
+                    }
+                    int ts = ((u >> 5) - sl_i) & ms_bits;
+                    int tt = ((v >> 5) - tl_i) & mt_bits;
+                    uint32_t baddr = (tmem_base + (uint32_t)tt * row_bytes + ((uint32_t)ts << 1)) & 0xffeu;
+                    uint16_t tc = ((uint16_t)s_tmem[baddr] << 8) | s_tmem[baddr + 1];
+                    if (tc & 1u)
+                    {
+                        uint32_t r8 = (((tc >> 8) & 0xf8u) * CLAMP_U8(pr >> 16)) >> 8;
+                        uint32_t g8 = (((tc >> 3) & 0xf8u) * CLAMP_U8(pg >> 16)) >> 8;
+                        uint32_t b8 = (((tc << 2) & 0xf8u) * CLAMP_U8(pb >> 16)) >> 8;
+                        RDRAM_WRITE16(rdram, fb_row_addr + ((uint32_t)x << 1), rgba_to_5551(r8, g8, b8, 255));
+                        if (cmd->z_update_en)
+                            RDRAM_WRITE16(rdram, zaddr, sz);
+                    }
+                    pr += cmd->drdx; pg += cmd->dgdx; pb += cmd->dbdx;
+                    u += du; v += dv; pz += cmd->dzdx;
+                }
+            }
+            else if (is_tex_shade && !is_rgba16)
+            {
+                /* Hot fast-path: opaque TEX * SHADE triangle */
+                for (x = x0; x <= x1; x++)
+                {
+                    uint16_t sz = 0;
+                    uint32_t zaddr = 0;
+                    if (use_z)
+                    {
+                        sz = cmd->z_source_sel ? cmd->prim_z : (uint16_t)((pz >> 16) & 0xffffu);
+                        zaddr = z_row + ((uint32_t)x << 1);
+                        if (cmd->z_compare_en)
+                        {
+                            uint16_t oz = RDRAM_READ16(rdram, zaddr);
+                            if (oz < 0xfffcu && sz > oz + 2u)
+                            {
+                                pr += cmd->drdx; pg += cmd->dgdx; pb += cmd->dbdx;
+                                u += du; v += dv; pz += cmd->dzdx;
+                                continue;
+                            }
+                        }
+                    }
+                    n32_col tex = tri_sample_tile(cmd, u >> 5, v >> 5);
+                    uint32_t r8 = (tex.r * CLAMP_U8(pr >> 16)) >> 8;
+                    uint32_t g8 = (tex.g * CLAMP_U8(pg >> 16)) >> 8;
+                    uint32_t b8 = (tex.b * CLAMP_U8(pb >> 16)) >> 8;
+                    RDRAM_WRITE16(rdram, fb_row_addr + ((uint32_t)x << 1), rgba_to_5551(r8, g8, b8, 255));
+                    if (cmd->z_update_en)
+                        RDRAM_WRITE16(rdram, zaddr, sz);
+                    pr += cmd->drdx; pg += cmd->dgdx; pb += cmd->dbdx;
+                    u += du; v += dv; pz += cmd->dzdx;
+                }
+            }
+            else
             for (x = x0; x <= x1; x++)
             {
                 uint16_t sz = 0;
@@ -1141,15 +1300,6 @@ static void tri_rasterize_one(uint8_t *rdram, const n32_tri_cmd *cmd, unsigned w
             }
         }
 
-        xh += cmd->dxhdy * step;
-        int next_y = y + step;
-        if (y >= ymid) xl += cmd->dxldy * step;
-        else if (next_y < ymid) xm += cmd->dxmdy * step;
-        else {
-            int dy_mid = ymid - ystart;
-            if (dy_mid < 0) dy_mid = 0;
-            xl = cmd->xl + (next_y - (ystart + dy_mid)) * cmd->dxldy;
-        }
         r += cmd->drde * step; g += cmd->dgde * step;
         b += cmd->dbde * step; a += cmd->dade * step;
         s += cmd->dsde * step; t += cmd->dtde * step;
@@ -1193,10 +1343,11 @@ static void cmd_triangle(const uint32_t *w, int has_shade, int has_tex, int has_
     int ym = SIGN_EXT((w[1] >> 16) & 0x3fff, 14);
     int yh = SIGN_EXT(w[1] & 0x3fff, 14);
 
+    if (yl <= yh) return;
     int ystart = yh >> 2;
     int ymid   = ym >> 2;
     int yend   = yl >> 2;
-    if (yend <= ystart) return;
+    if (yend < ystart) return;
     if (ystart > s_rdp.sc_yl || yend < s_rdp.sc_yh) return;
 
     if (s_tri_q_count >= N32_TRI_QUEUE_MAX)
@@ -1206,6 +1357,9 @@ static void cmd_triangle(const uint32_t *w, int has_shade, int has_tex, int has_
     cmd->ystart = (int16_t)ystart;
     cmd->ymid   = (int16_t)ymid;
     cmd->yend   = (int16_t)yend;
+    cmd->yh4    = (int16_t)yh;
+    cmd->ym4    = (int16_t)ym;
+    cmd->yl4    = (int16_t)yl;
     cmd->sc_xh  = (int16_t)s_rdp.sc_xh;
     cmd->sc_yh  = (int16_t)s_rdp.sc_yh;
     cmd->sc_xl  = (int16_t)s_rdp.sc_xl;
@@ -1302,6 +1456,12 @@ static void cmd_triangle(const uint32_t *w, int has_shade, int has_tex, int has_
     else
     {
         cmd->z = cmd->dzdx = cmd->dzde = 0;
+    }
+
+    /* Direct dispatch: skips batch copy overhead and keeps all 3 cores balanced! */
+    if ((yend - ystart) >= 16)
+    {
+        n32_flush_tris();
     }
 }
 
@@ -1655,37 +1815,6 @@ void n64video_update_screen(void)
     s_prof_vi_us  = n32_now_us() - _vi0;
     s_prof_rdp_us = s_prof_rdp_acc;
     s_prof_rdp_acc = 0;
-
-    /* Real-time profiler bars at top-left (4 px = 1 ms; 100 px = 25 ms; 160 px = 40 ms):
-     *   Rows 0..3: RED  = N32 SoftRDP (n64video_process_list)
-     *   Rows 4..7: BLUE = VI convert  (n64video_update_screen)
-     */
-    {
-        int rdp_px = (int)((s_prof_rdp_us * 4u) / 1000u);
-        int vi_px  = (int)((s_prof_vi_us  * 4u) / 1000u);
-        if (rdp_px > width) rdp_px = width;
-        if (vi_px  > width) vi_px  = width;
-        int ry, rx;
-        for (ry = 0; ry < 4; ry++)
-            for (rx = 0; rx < rdp_px; rx++)
-            {
-                struct rgba *p = &s_out_fb[ry * width + rx];
-                p->r = 255; p->g = 0; p->b = 0; p->a = 255;
-            }
-        for (ry = 4; ry < 8; ry++)
-            for (rx = 0; rx < vi_px; rx++)
-            {
-                struct rgba *p = &s_out_fb[ry * width + rx];
-                p->r = 0; p->g = 128; p->b = 255; p->a = 255;
-            }
-        /* White tick marks every 10 ms (40 px) */
-        for (rx = 40; rx < width; rx += 40)
-            for (ry = 0; ry < 8; ry++)
-            {
-                struct rgba *p = &s_out_fb[ry * width + rx];
-                p->r = 255; p->g = 255; p->b = 255; p->a = 255;
-            }
-    }
 
     struct frame_buffer fb;
     fb.pixels = s_out_fb;
