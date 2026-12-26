@@ -874,13 +874,20 @@ static void v3d_emit_tex_tri(int tilenum,
     int16_t iy1 = (int16_t)CLAMP_F(y1 * 16.0f, -2048.0f, 32000.0f);
     int16_t ix2 = (int16_t)CLAMP_F(x2 * 16.0f, -2048.0f, 32000.0f);
     int16_t iy2 = (int16_t)CLAMP_F(y2 * 16.0f, -2048.0f, 32000.0f);
-    vp = ClU16(vp, (uint16_t)ix0); vp = ClU16(vp, (uint16_t)iy0); vp = ClFloat(vp, z0); vp = ClFloat(vp, 1.0f);
+    float wmax = wc0;
+    if (wc1 > wmax) wmax = wc1;
+    if (wc2 > wmax) wmax = wc2;
+    float inv_wmax = (wmax > 1e-6f) ? (1.0f / wmax) : 1.0f;
+    float rhw0 = CLAMP_F(wc0 * inv_wmax, 1e-4f, 1.0f);
+    float rhw1 = CLAMP_F(wc1 * inv_wmax, 1e-4f, 1.0f);
+    float rhw2 = CLAMP_F(wc2 * inv_wmax, 1e-4f, 1.0f);
+
+    vp = ClU16(vp, (uint16_t)ix0); vp = ClU16(vp, (uint16_t)iy0); vp = ClFloat(vp, z0); vp = ClFloat(vp, rhw0);
     vp = ClFloat(vp, u0 * invw); vp = ClFloat(vp, v0 * invh);
-    vp = ClU16(vp, (uint16_t)ix1); vp = ClU16(vp, (uint16_t)iy1); vp = ClFloat(vp, z1); vp = ClFloat(vp, 1.0f);
+    vp = ClU16(vp, (uint16_t)ix1); vp = ClU16(vp, (uint16_t)iy1); vp = ClFloat(vp, z1); vp = ClFloat(vp, rhw1);
     vp = ClFloat(vp, u1 * invw); vp = ClFloat(vp, v1 * invh);
-    vp = ClU16(vp, (uint16_t)ix2); vp = ClU16(vp, (uint16_t)iy2); vp = ClFloat(vp, z2); vp = ClFloat(vp, 1.0f);
+    vp = ClU16(vp, (uint16_t)ix2); vp = ClU16(vp, (uint16_t)iy2); vp = ClFloat(vp, z2); vp = ClFloat(vp, rhw2);
     vp = ClFloat(vp, u2 * invw); vp = ClFloat(vp, v2 * invh);
-    (void)wc0; (void)wc1; (void)wc2;
     s_vert_off += 64u;
 
     uint32_t nvoff = s_nvs_off;
@@ -1309,13 +1316,13 @@ static void cmd_triangle(const uint32_t *w, int has_shade, int has_tex, int has_
         float w_h_l   = ww + dwde * dyl;
         float w_l_l   = w_h_l + dwdx * (x_l_l - x_h_l);
 
-        float wc0   = (s_rdp.persp_tex_en && ww      > 1.0f) ? CLAMP_F(ww      * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
-        float wc_mt = (s_rdp.persp_tex_en && w_m_top > 1.0f) ? CLAMP_F(w_m_top * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
-        float wc_hm = (s_rdp.persp_tex_en && w_h_m   > 1.0f) ? CLAMP_F(w_h_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
-        float wc_mm = (s_rdp.persp_tex_en && w_m_m   > 1.0f) ? CLAMP_F(w_m_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
-        float wc_lm = (s_rdp.persp_tex_en && w_l_m   > 1.0f) ? CLAMP_F(w_l_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
-        float wc_hl = (s_rdp.persp_tex_en && w_h_l   > 1.0f) ? CLAMP_F(w_h_l   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
-        float wc_ll = (s_rdp.persp_tex_en && w_l_l   > 1.0f) ? CLAMP_F(w_l_l   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc0   = s_rdp.persp_tex_en ? CLAMP_F(ww      * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_mt = s_rdp.persp_tex_en ? CLAMP_F(w_m_top * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_hm = s_rdp.persp_tex_en ? CLAMP_F(w_h_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_mm = s_rdp.persp_tex_en ? CLAMP_F(w_m_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_lm = s_rdp.persp_tex_en ? CLAMP_F(w_l_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_hl = s_rdp.persp_tex_en ? CLAMP_F(w_h_l   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_ll = s_rdp.persp_tex_en ? CLAMP_F(w_l_l   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
 
         float iw0   = 1.0f / wc0;
         float iw_mt = 1.0f / wc_mt;
