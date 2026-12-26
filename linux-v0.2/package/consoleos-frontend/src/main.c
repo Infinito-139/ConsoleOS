@@ -1755,6 +1755,9 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     if (strstr(core_path, "eduke32") || strstr(core_path, "rednukem") ||
         strstr(core_path, "voidsw")  || strstr(core_path, "nblood")) {
         sync_log_to_usb();
+        /* Hide tty1 text/cursor during the brief KMSDRM relaunch */
+        FILE *tty = fopen("/dev/tty1", "w");
+        if (tty) { fputs("\033[2J\033[H\033[?25l", tty); fclose(tty); }
         SDL_Quit();
         execl("/usr/bin/consoleos", "consoleos", (char *)NULL);
         _exit(0);
@@ -1927,9 +1930,6 @@ static const char *core_for_rom(const system_def_t *sys, const char *rom_name) {
     if (strcmp(sys->id, "ports") != 0) return sys->core;
     if (has_ext_ci(rom_name, "rff") || strcasestr(rom_name, "blood"))
         return "nblood_libretro.so";
-    if (has_ext_ci(rom_name, "z64") || has_ext_ci(rom_name, "n64") ||
-        has_ext_ci(rom_name, "v64") || strcasestr(rom_name, "duke64"))
-        return "rednukem_duke_libretro.so";
     if (has_ext_ci(rom_name, "grp")) {
         if (strcasestr(rom_name, "sw") || strcasestr(rom_name, "shadow"))
             return "voidsw_libretro.so";
@@ -1973,7 +1973,6 @@ static bool find_port_entry_in_dir(const char *dir, char *out_path, size_t out_s
             if (strcasecmp(de->d_name, "vacation.grp") == 0 ||
                 strcasecmp(de->d_name, "nwinter.grp") == 0 ||
                 strcasecmp(de->d_name, "dukedc.grp") == 0 ||
-                strcasecmp(de->d_name, "duke64.z64") == 0 ||
                 strcasecmp(de->d_name, "pak0.pak") == 0 ||
                 strcasecmp(de->d_name, "pak0.pk3") == 0 ||
                 strcasecmp(de->d_name, "sw.grp") == 0 ||
@@ -1987,9 +1986,6 @@ static bool find_port_entry_in_dir(const char *dir, char *out_path, size_t out_s
             } else if (!fallback[0] && (has_ext_ci(de->d_name, "wad") ||
                                  has_ext_ci(de->d_name, "grp") ||
                                  has_ext_ci(de->d_name, "rff") ||
-                                 has_ext_ci(de->d_name, "z64") ||
-                                 has_ext_ci(de->d_name, "n64") ||
-                                 has_ext_ci(de->d_name, "v64") ||
                                  has_ext_ci(de->d_name, "pak") ||
                                  has_ext_ci(de->d_name, "pk3"))) {
                 snprintf(fallback, sizeof(fallback), "%s", full);
@@ -2086,6 +2082,109 @@ static void crash_signal_handler(int sig) {
     _exit(128 + sig);
 }
 
+/* === Bluetooth pairing helpers (BlueZ bluetoothctl) === */
+#define MAX_BT_DEVICES 16
+
+typedef struct {
+    char mac[20];
+    char name[64];
+    bool paired;
+    bool connected;
+} bt_device_t;
+
+static bt_device_t g_bt_devs[MAX_BT_DEVICES];
+static int g_bt_count = 0;
+static bool g_bt_scanning = false;
+static char g_bt_status[64] = "READY";
+
+static int bt_find_mac(const char *mac) {
+    for (int i = 0; i < g_bt_count; i++) {
+        if (strcasecmp(g_bt_devs[i].mac, mac) == 0) return i;
+    }
+    return -1;
+}
+
+static void bt_parse_devices_cmd(const char *cmd, bool mark_paired, bool mark_connected) {
+    FILE *p = popen(cmd, "r");
+    if (!p) return;
+    char line[256];
+    while (fgets(line, sizeof(line), p)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        /* Format: "Device XX:XX:XX:XX:XX:XX Friendly Name" */
+        if (strncmp(line, "Device ", 7) != 0) continue;
+        const char *mac_start = line + 7;
+        if (strlen(mac_start) < 17) continue;
+        char mac[20];
+        memcpy(mac, mac_start, 17);
+        mac[17] = '\0';
+        const char *name = (strlen(mac_start) > 18) ? mac_start + 18 : mac;
+        int idx = bt_find_mac(mac);
+        if (idx < 0) {
+            if (g_bt_count >= MAX_BT_DEVICES) continue;
+            idx = g_bt_count++;
+            memset(&g_bt_devs[idx], 0, sizeof(bt_device_t));
+            snprintf(g_bt_devs[idx].mac, sizeof(g_bt_devs[idx].mac), "%s", mac);
+            snprintf(g_bt_devs[idx].name, sizeof(g_bt_devs[idx].name), "%s", name);
+        } else if (name[0] && strcasecmp(g_bt_devs[idx].name, mac) == 0) {
+            snprintf(g_bt_devs[idx].name, sizeof(g_bt_devs[idx].name), "%s", name);
+        }
+        if (mark_paired) g_bt_devs[idx].paired = true;
+        if (mark_connected) g_bt_devs[idx].connected = true;
+    }
+    pclose(p);
+}
+
+static void bt_refresh_devices(void) {
+    g_bt_count = 0;
+    bt_parse_devices_cmd("bluetoothctl devices 2>/dev/null", false, false);
+    bt_parse_devices_cmd("bluetoothctl devices Paired 2>/dev/null", true, false);
+    bt_parse_devices_cmd("bluetoothctl devices Connected 2>/dev/null", true, true);
+}
+
+static void bt_start_scan(void) {
+    if (system("bluetoothctl power on >/dev/null 2>&1") != 0) {
+        snprintf(g_bt_status, sizeof(g_bt_status), "BT ADAPTER ERROR");
+        g_bt_scanning = false;
+        return;
+    }
+    if (system("bluetoothctl agent NoInputNoOutput >/dev/null 2>&1; bluetoothctl default-agent >/dev/null 2>&1") != 0) {
+        /* ignore if agent already registered */
+    }
+    int rc = system("bluetoothctl --timeout 10 scan on >/dev/null 2>&1 &");
+    (void)rc;
+    g_bt_scanning = true;
+    snprintf(g_bt_status, sizeof(g_bt_status), "SCANNING...");
+}
+
+static void bt_connect_device(int idx) {
+    if (idx < 0 || idx >= g_bt_count) return;
+    char cmd[256];
+    const char *mac = g_bt_devs[idx].mac;
+    if (g_bt_devs[idx].connected) {
+        snprintf(cmd, sizeof(cmd), "bluetoothctl disconnect %s >/dev/null 2>&1", mac);
+        int rc = system(cmd);
+        snprintf(g_bt_status, sizeof(g_bt_status), rc == 0 ? "DISCONNECTED" : "DISCONNECT FAILED");
+    } else {
+        snprintf(cmd, sizeof(cmd),
+                 "bluetoothctl pair %s >/dev/null 2>&1; "
+                 "bluetoothctl trust %s >/dev/null 2>&1; "
+                 "bluetoothctl connect %s >/dev/null 2>&1",
+                 mac, mac, mac);
+        int rc = system(cmd);
+        snprintf(g_bt_status, sizeof(g_bt_status), rc == 0 ? "CONNECTED!" : "CONNECT FAILED");
+    }
+    bt_refresh_devices();
+}
+
+static void bt_remove_device(int idx) {
+    if (idx < 0 || idx >= g_bt_count) return;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "bluetoothctl remove %s >/dev/null 2>&1", g_bt_devs[idx].mac);
+    int rc = system(cmd);
+    snprintf(g_bt_status, sizeof(g_bt_status), rc == 0 ? "REMOVED" : "REMOVE FAILED");
+    bt_refresh_devices();
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2124,9 +2223,11 @@ int main(int argc, char **argv) {
     const char *gl_ren = (const char *)glGetString(GL_RENDERER);
     if (!gl_ren) gl_ren = "UNKNOWN GPU";
 
-    enum { MODE_SYSTEMS = 0, MODE_ROMS = 1, MODE_SETTINGS = 2, MODE_DISCS = 3 };
+    enum { MODE_SYSTEMS = 0, MODE_ROMS = 1, MODE_SETTINGS = 2, MODE_DISCS = 3, MODE_BLUETOOTH = 4 };
     int mode = MODE_SYSTEMS;
-    int sel_sys = 0, sel_rom = 0, sel_set = 0, sel_disc = 0, rom_count = 0, disc_count = 0;
+    int sel_sys = 0, sel_rom = 0, sel_set = 0, sel_disc = 0, sel_bt = 0, rom_count = 0, disc_count = 0;
+    uint32_t bt_refresh_tick = 0;
+    uint32_t bt_scan_start = 0;
     int vis_sys[NUM_SYSTEMS];
     int vis_count = 0;
     int prev_usb_count = -1;
@@ -2134,7 +2235,7 @@ int main(int argc, char **argv) {
     static char disc_paths[16][PATH_MAX_LEN];
     static char active_m3u_path[PATH_MAX_LEN];
     static char active_m3u_name[256];
-    const int NUM_SETTINGS = 7;
+    const int NUM_SETTINGS = 8;
     static rom_entry_t roms[MAX_ROMS];
     char usb_drives[MAX_USB_DRIVES][64];
     int usb_count = 0;
@@ -2162,7 +2263,9 @@ int main(int argc, char **argv) {
         uint8_t ok = g_pad_state[RETRO_DEVICE_ID_JOYPAD_B] || g_pad_state[RETRO_DEVICE_ID_JOYPAD_START];
         uint8_t bk = g_pad_state[RETRO_DEVICE_ID_JOYPAD_A];
         uint8_t sl = g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT];
-        static uint8_t prev_sl = 0;
+        uint8_t xb = g_pad_state[RETRO_DEVICE_ID_JOYPAD_X];
+        uint8_t yb = g_pad_state[RETRO_DEVICE_ID_JOYPAD_Y];
+        static uint8_t prev_sl = 0, prev_xb = 0, prev_yb = 0;
 
         if (g_pause_req) {
             g_pause_req = false;
@@ -2231,7 +2334,7 @@ int main(int argc, char **argv) {
                 g_save_name_override[0] = '\0';
                 mode = MODE_ROMS;
             }
-        } else { /* MODE_SETTINGS */
+        } else if (mode == MODE_SETTINGS) {
             if (up && !prev_up) sel_set = (sel_set + NUM_SETTINGS - 1) % NUM_SETTINGS;
             if (dn && !prev_dn) sel_set = (sel_set + 1) % NUM_SETTINGS;
             if (bk && !prev_bk) { save_settings(); mode = MODE_SYSTEMS; }
@@ -2248,11 +2351,60 @@ int main(int argc, char **argv) {
                     case 3: g_cfg.audio_enabled = !g_cfg.audio_enabled; save_settings(); break;
                     case 4: g_cfg.cpu_perf      = !g_cfg.cpu_perf;      apply_cpu_governor(); save_settings(); break;
                     case 5: g_cfg.usb_log       = !g_cfg.usb_log;       save_settings(); break;
-                    case 6: if (ok && !prev_ok) { save_settings(); mode = MODE_SYSTEMS; } break;
+                    case 6:
+                        if (ok && !prev_ok) {
+                            save_settings();
+                            mode = MODE_BLUETOOTH;
+                            sel_bt = 0;
+                            bt_refresh_devices();
+                            bt_start_scan();
+                            bt_scan_start = SDL_GetTicks();
+                            bt_refresh_tick = 0;
+                        }
+                        break;
+                    case 7: if (ok && !prev_ok) { save_settings(); mode = MODE_SYSTEMS; } break;
+                }
+            }
+        } else { /* MODE_BLUETOOTH */
+            uint32_t now = SDL_GetTicks();
+            if (g_bt_scanning && (now - bt_scan_start) >= 10500) {
+                g_bt_scanning = false;
+                if (strcmp(g_bt_status, "SCANNING...") == 0)
+                    snprintf(g_bt_status, sizeof(g_bt_status), "READY");
+                bt_refresh_devices();
+            }
+            if ((++bt_refresh_tick % 90) == 0) {
+                bt_refresh_devices();
+                if (sel_bt >= g_bt_count) sel_bt = g_bt_count > 0 ? g_bt_count - 1 : 0;
+            }
+            if (bk && !prev_bk) {
+                g_bt_scanning = false;
+                mode = MODE_SETTINGS;
+            }
+            if ((xb && !prev_xb)) {
+                bt_start_scan();
+                bt_scan_start = now;
+                bt_refresh_devices();
+            }
+            if (g_bt_count > 0) {
+                if (up && !prev_up) sel_bt = (sel_bt + g_bt_count - 1) % g_bt_count;
+                if (dn && !prev_dn) sel_bt = (sel_bt + 1) % g_bt_count;
+                if (ok && !prev_ok) {
+                    snprintf(g_bt_status, sizeof(g_bt_status),
+                             g_bt_devs[sel_bt].connected ? "DISCONNECTING..." : "CONNECTING...");
+                    draw_rect(0, 327, 640, 33, COL_BAR);
+                    draw_text(18, 340, g_bt_status, COL_ACCENT, 1);
+                    present_rgba(g_ui_fb, 640, 360);
+                    bt_connect_device(sel_bt);
+                }
+                if (yb && !prev_yb && g_bt_devs[sel_bt].paired) {
+                    bt_remove_device(sel_bt);
+                    if (sel_bt >= g_bt_count) sel_bt = g_bt_count > 0 ? g_bt_count - 1 : 0;
                 }
             }
         }
         prev_up = up; prev_dn = dn; prev_lf = lf; prev_rt = rt; prev_ok = ok; prev_bk = bk; prev_sl = sl;
+        prev_xb = xb; prev_yb = yb;
 
         /* === GarlicOS-inspired Minimal Dark UI === */
         draw_rect(0, 0, 640, 360, COL_BG);
@@ -2260,10 +2412,11 @@ int main(int argc, char **argv) {
         /* Top bar */
         draw_rect(0, 0, 640, 34, COL_BAR);
         draw_rect(0, 34, 640, 1, COL_BORDER);
-        const char *title = (mode == MODE_SYSTEMS) ? "CONSOLEOS"
+        const char *title = (mode == MODE_SYSTEMS)   ? "CONSOLEOS"
                           : (mode == MODE_ROMS && vis_count > 0) ? g_systems[vis_sys[sel_sys]].name
-                          : (mode == MODE_DISCS)   ? "SELECT DISC"
-                          :                          "SETTINGS";
+                          : (mode == MODE_DISCS)     ? "SELECT DISC"
+                          : (mode == MODE_BLUETOOTH) ? "BLUETOOTH"
+                          :                            "SETTINGS";
         draw_text(18, 10, title, COL_TEXT, 2);
 
         /* Top-right status pills (USB, TEMP, GOV) */
@@ -2383,40 +2536,72 @@ int main(int argc, char **argv) {
                     draw_pill(550, y + 3, "M3U", sel ? COL_GREEN : COL_MUTED, COL_BG);
                 }
             }
-        } else { /* MODE_SETTINGS */
-            const char *names[7] = {
+        } else if (mode == MODE_SETTINGS) {
+            const char *names[8] = {
                 "ASPECT RATIO",
                 "VIDEO FILTER",
                 "AUDIO FILTER",
                 "AUDIO",
                 "CPU GOVERNOR",
                 "USB LOG SYNC",
+                "BLUETOOTH",
                 "BACK TO MENU"
             };
             const char *vf_lbl = (g_cfg.video_smooth == 0) ? "OFF"
                                : (g_cfg.video_smooth == 1) ? "SHARP"
                                : (g_cfg.video_smooth == 2) ? "SMOOTH"
                                :                             "CRT";
-            const char *vals[7] = {
+            const char *vals[8] = {
                 g_cfg.aspect_full   ? "FULL"        : "AUTO",
                 vf_lbl,
                 g_cfg.audio_filter  ? "LOW PASS"    : "OFF",
                 g_cfg.audio_enabled ? "ON"          : "OFF",
                 g_cfg.cpu_perf      ? "PERFORMANCE" : "ONDEMAND",
                 g_cfg.usb_log       ? "ON"          : "OFF",
+                "PAIR",
                 ""
             };
             for (int i = 0; i < NUM_SETTINGS; i++) {
-                int y = 50 + i * 36;
+                int y = 44 + i * 34;
                 bool sel = (i == sel_set);
-                draw_rrect(24, y - 3, 592, 28, sel ? COL_SEL : COL_PANEL);
-                if (sel) draw_border(24, y - 3, 592, 28, COL_ACCENT);
-                draw_text(40, y + 7, names[i], sel ? COL_TEXT : COL_MUTED, 1);
+                draw_rrect(24, y - 2, 592, 26, sel ? COL_SEL : COL_PANEL);
+                if (sel) draw_border(24, y - 2, 592, 26, COL_ACCENT);
+                draw_text(40, y + 6, names[i], sel ? COL_TEXT : COL_MUTED, 1);
                 if (vals[i][0]) {
                     char vbuf[32];
-                    snprintf(vbuf, sizeof(vbuf), "< %s >", vals[i]);
+                    if (i == 6) snprintf(vbuf, sizeof(vbuf), "%s >", vals[i]);
+                    else        snprintf(vbuf, sizeof(vbuf), "< %s >", vals[i]);
                     int vw = text_width(vbuf, 1);
-                    draw_text(596 - vw, y + 7, vbuf, sel ? COL_ACCENT : COL_CYAN, 1);
+                    draw_text(596 - vw, y + 6, vbuf, sel ? COL_ACCENT : COL_CYAN, 1);
+                }
+            }
+        } else { /* MODE_BLUETOOTH */
+            draw_text(24, 44, g_bt_status, g_bt_scanning ? COL_ACCENT : COL_CYAN, 1);
+            if (g_bt_count == 0) {
+                draw_rrect(130, 128, 380, 90, COL_PANEL);
+                draw_border(130, 128, 380, 90, COL_BORDER);
+                draw_text_center(320, 152, g_bt_scanning ? "SCANNING..." : "NO DEVICES FOUND", COL_TEXT, 2);
+                draw_text_center(320, 184, "PUT CONTROLLER IN PAIRING MODE AND PRESS X", COL_MUTED, 1);
+            } else {
+                int visible = 9;
+                int start = (sel_bt > visible - 3) ? sel_bt - (visible - 3) : 0;
+                for (int i = 0; i < visible && start + i < g_bt_count; i++) {
+                    int idx = start + i;
+                    int y = 66 + i * 28;
+                    bool sel = (idx == sel_bt);
+                    draw_rrect(24, y - 2, 592, 24, sel ? COL_SEL : COL_PANEL);
+                    if (sel) draw_border(24, y - 2, 592, 24, COL_ACCENT);
+                    char lbl[72];
+                    snprintf(lbl, sizeof(lbl), "%.38s  %s", g_bt_devs[idx].name, g_bt_devs[idx].mac);
+                    draw_text(38, y + 6, lbl, sel ? COL_TEXT : COL_MUTED, 1);
+                    int badge_x = 608;
+                    if (g_bt_devs[idx].connected) {
+                        badge_x -= text_width("CONN", 1) + 12;
+                        draw_pill(badge_x, y + 3, "CONN", COL_BG, COL_GREEN);
+                    } else if (g_bt_devs[idx].paired) {
+                        badge_x -= text_width("PAIRED", 1) + 12;
+                        draw_pill(badge_x, y + 3, "PAIRED", COL_BG, COL_CYAN);
+                    }
                 }
             }
         }
@@ -2439,6 +2624,15 @@ int main(int argc, char **argv) {
             draw_text(bx, 340, "BACK", COL_MUTED, 1); bx += 42;
             bx += draw_pill(bx, 337, "L/R", COL_BG, COL_MUTED) + 4;
             draw_text(bx, 340, "PAGE", COL_MUTED, 1);
+        } else if (mode == MODE_BLUETOOTH) {
+            bx += draw_pill(bx, 337, "A", COL_BG, COL_ACCENT) + 4;
+            draw_text(bx, 340, "PAIR/CONN", COL_MUTED, 1); bx += 72;
+            bx += draw_pill(bx, 337, "X", COL_BG, COL_GREEN) + 4;
+            draw_text(bx, 340, "SCAN", COL_MUTED, 1); bx += 42;
+            bx += draw_pill(bx, 337, "Y", COL_BG, COL_TEXT) + 4;
+            draw_text(bx, 340, "REMOVE", COL_MUTED, 1); bx += 54;
+            bx += draw_pill(bx, 337, "B", COL_BG, COL_MUTED) + 4;
+            draw_text(bx, 340, "BACK", COL_MUTED, 1);
         } else {
             bx += draw_pill(bx, 337, "L/R", COL_BG, COL_ACCENT) + 4;
             draw_text(bx, 340, "CHANGE", COL_MUTED, 1); bx += 54;
