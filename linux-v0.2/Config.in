@@ -1,0 +1,1 @@
+source "$BR2_EXTERNAL_CONSOLEOS_PATH/package/consoleos-frontend/Config.in"
