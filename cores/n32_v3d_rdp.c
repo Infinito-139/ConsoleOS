@@ -132,8 +132,8 @@
 #define N32_TILE_W              5u
 #define N32_TILE_H              4u
 
-/* GPU buffer layout (8 MB uncached coherent) */
-#define GPU_MEM_SIZE            (8u * 1024u * 1024u)
+/* GPU buffer layout (12 MB uncached coherent) */
+#define GPU_MEM_SIZE            (12u * 1024u * 1024u)
 #define OFF_FB                  0x000000u   /* 320*240*4 = 307,200 B */
 #define OFF_TILE_ALLOC          0x080000u   /* 1.5 MB */
 #define OFF_TILE_STATE          0x200000u   /* 64 KB */
@@ -148,8 +148,8 @@
 #define OFF_VERTS_END           0x430000u
 #define OFF_NVSTATES            0x430000u   /* 512 KB */
 #define OFF_NVSTATES_END        0x4B0000u
-#define OFF_TEX_POOL            0x4C0000u   /* 3 MB */
-#define OFF_TEX_POOL_END        0x7C0000u
+#define OFF_TEX_POOL            0x4C0000u   /* 7 MB */
+#define OFF_TEX_POOL_END        0xBC0000u
 
 /* Exported prescale buffer for libretro.c */
 struct rgba prescale[640 * 625];
@@ -332,18 +332,24 @@ static inline uint64_t QpuAluSf(uint32_t sig, uint32_t sf,
 
 static void write_shader_tex(uint64_t *out)
 {
-    /* Varyings: v0=S, v1=T (0..1) -> TMU0 nearest RGBA8888 -> alpha discard (a==0) -> tlbc */
+    /* Fast uniform-tinted TMU0 shader (num_vary=2: S,T; 64B/tri; 13 instructions!):
+     *   unif[0] = tint ABGR8888 (read by ALU `unif` BEFORE tmu0_s)
+     *   unif[1] = TMU0 P0 (base addr)
+     *   unif[2] = TMU0 P1 (type/width/height/filter/wrap)
+     *   QPU_A_AND = 20 (alpha discard: a == 0) */
     uint32_t i = 0;
     out[i++] = QpuLdi(0u, 0xFF000000u);                                                                /* ra0 = alpha mask */
     out[i++] = QpuLdi(1u, 0x00000000u);                                                                /* ra1 = 0 */
-    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 32u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);             /* S */
-    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);             /* T */
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 3u, 39u, 21u, 0u, 32u, 39u, 6u, 6u, 0u, 0u);             /* mov ra3, unif (pu[0] = tint) */
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 32u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);             /* r0 = v0 (S) */
+    out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 33u, 39u, 1u, 0u, 35u, 39u, 6u, 5u, 0u, 0u);             /* r1 = v1 (T) */
     out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 57u, 39u, 21u, 0u, 39u, 39u, 1u, 1u, 0u, 0u);            /* tmu0_t = T */
     out[i++] = QpuAluFull(1u, 0u, 0u, 1u, 0u, 56u, 39u, 21u, 0u, 39u, 39u, 0u, 0u, 0u, 0u);            /* tmu0_s = S */
     out[i++] = 0xA00009E7009E7000ULL;                                                                  /* ldtmu0 -> r4 */
-    out[i++] = QpuAluSf(1u, 1u, 1u, 0u, 39u, 39u, 19u, 0u, 0u, 39u, 4u, 6u, 0u, 0u);                   /* and.setf nop, r4, ra0 */
+    out[i++] = QpuAluFull(1u, 0u, 0u, 0u, 1u, 39u, 32u, 0u, 3u, 3u, 39u, 0u, 0u, 4u, 6u);              /* v8muld r0, r4, ra3 */
+    out[i++] = QpuAluSf(1u, 1u, 1u, 0u, 39u, 39u, 20u, 0u, 0u, 39u, 4u, 6u, 0u, 0u);                   /* and.setf nop, r4, ra0 (QPU_A_AND=20) */
     out[i++] = QpuAluSf(1u, 0u, 2u, 0u, 42u, 39u, 21u, 0u, 1u, 39u, 6u, 6u, 0u, 0u);                   /* mov.zs ms_mask, 0 (discard) */
-    out[i++] = QpuAluSf(4u, 0u, 3u, 0u, 45u, 39u, 21u, 0u, 39u, 39u, 4u, 4u, 0u, 0u);                  /* sbwait; mov.zc tlbc, r4 */
+    out[i++] = QpuAluSf(4u, 0u, 3u, 0u, 45u, 39u, 21u, 0u, 39u, 39u, 0u, 0u, 0u, 0u);                  /* sbwait; mov.zc tlbc, r0 */
     out[i++] = 0x300009E7009E7000ULL; /* thrend */
     out[i++] = 0x100009E7009E7000ULL; /* nop */
     out[i++] = 0x500009E7009E7000ULL; /* nop; sb_unlock */
@@ -435,6 +441,10 @@ static uint32_t s_dbg_bg_th      = 0u;
 static uint32_t s_dbg_bg_line    = 0u;
 static uint32_t s_dbg_bg_tmem    = 0u;
 static uint32_t s_dbg_bg_wrap    = 0u;
+static uint32_t s_dbg_tex_ovf    = 0u;
+static uint32_t s_dbg_tw_last    = 0u;
+static uint32_t s_dbg_th_last    = 0u;
+static uint32_t s_dbg_ln_last    = 0u;
 
 static void dbg_draw_hex4(uint32_t *dst, int x, int y, uint32_t val, uint32_t col)
 {
@@ -492,6 +502,8 @@ typedef struct {
     int w, h;
     int tilenum, format, size, line, tmem, palette;
     int sl, tl, sh, th, mask_s, mask_t, en_tlut;
+    uint32_t tlut_base;
+    int tlut_type;
 } n32_tex_cache_entry;
 
 static n32_tex_cache_entry s_tex_cache[TEX_CACHE_SIZE];
@@ -586,7 +598,8 @@ static uint32_t upload_tile_to_gpu(int tilenum, int *out_w, int *out_h)
             e->tilenum == tilenum && e->format == tile->format && e->size == tile->size &&
             e->line == tile->line && e->tmem == tile->tmem && e->palette == tile->palette &&
             e->sl == tile->sl && e->tl == tile->tl && e->sh == tile->sh && e->th == tile->th &&
-            e->mask_s == tile->mask_s && e->mask_t == tile->mask_t && e->en_tlut == s_rdp.en_tlut)
+            e->mask_s == tile->mask_s && e->mask_t == tile->mask_t && e->en_tlut == s_rdp.en_tlut &&
+            e->tlut_base == s_rdp.tlut_base && e->tlut_type == s_rdp.tlut_type)
         {
             *out_w = e->w;
             *out_h = e->h;
@@ -601,14 +614,22 @@ static uint32_t upload_tile_to_gpu(int tilenum, int *out_w, int *out_h)
     tw = CLAMP_I(tw, 1, 128);
     th = CLAMP_I(th, 1, 128);
 
-    uint32_t bytes = (uint32_t)(tw * th * 4);
+    /* Round GPU raster dimensions up to power-of-2 (min 16) for VideoCore IV TMU0 row stride */
+    int gw = 16; while (gw < tw) gw <<= 1;
+    int gh = 16; while (gh < th) gh <<= 1;
+
+    uint32_t bytes = (uint32_t)(gw * gh * 4);
     uint32_t off = (s_tex_off + 0xFFFu) & ~0xFFFu;
     if (off + bytes > OFF_TEX_POOL_END)
     {
-        *out_w = (s_rdp.last_tex_w > 0) ? s_rdp.last_tex_w : 1;
-        *out_h = (s_rdp.last_tex_h > 0) ? s_rdp.last_tex_h : 1;
+        s_dbg_tex_ovf++;
+        *out_w = (s_rdp.last_tex_w > 0) ? s_rdp.last_tex_w : 16;
+        *out_h = (s_rdp.last_tex_h > 0) ? s_rdp.last_tex_h : 16;
         return s_rdp.last_tex_bus; /* Do not overwrite active textures mid-frame */
     }
+    s_dbg_tw_last = (uint32_t)tw;
+    s_dbg_th_last = (uint32_t)th;
+    s_dbg_ln_last = (uint32_t)tile->line;
 
     uint32_t *dst = (uint32_t *)(s_gpu_arm + off);
     uint32_t row_bytes = (uint32_t)(tile->line << 3);
@@ -619,6 +640,7 @@ static uint32_t upload_tile_to_gpu(int tilenum, int *out_w, int *out_h)
     for (y = 0; y < th; y++)
     {
         uint32_t rb = tbase + (uint32_t)y * row_bytes;
+        uint32_t last_px = 0xFFFFFFFFu;
         for (x = 0; x < tw; x++)
         {
             uint32_t px = 0xFFFFFFFFu;
@@ -682,14 +704,19 @@ static uint32_t upload_tile_to_gpu(int tilenum, int *out_w, int *out_h)
                     px = (i << 24) | (i << 16) | (i << 8) | i;
                 }
             }
-            dst[y * tw + x] = px;
+            dst[y * gw + x] = px;
+            last_px = px;
         }
+        for (; x < gw; x++)
+            dst[y * gw + x] = last_px;
     }
+    for (; y < gh; y++)
+        memcpy(&dst[y * gw], &dst[(th - 1) * gw], (uint32_t)gw * 4u);
 
     s_tex_off = off + bytes;
     s_rdp.last_tex_bus = s_gpu_bus + off;
-    s_rdp.last_tex_w = tw;
-    s_rdp.last_tex_h = th;
+    s_rdp.last_tex_w = gw;
+    s_rdp.last_tex_h = gh;
     s_rdp.last_tex_valid = 1;
     s_rdp.last_tile_id = tilenum;
     s_rdp.cached_gen = s_rdp.tmem_gen;
@@ -699,14 +726,15 @@ static uint32_t upload_tile_to_gpu(int tilenum, int *out_w, int *out_h)
         e->valid = 1;
         e->tmem_gen = s_rdp.tmem_gen;
         e->bus = s_rdp.last_tex_bus;
-        e->w = tw; e->h = th;
+        e->w = gw; e->h = gh;
         e->tilenum = tilenum; e->format = tile->format; e->size = tile->size;
         e->line = tile->line; e->tmem = tile->tmem; e->palette = tile->palette;
         e->sl = tile->sl; e->tl = tile->tl; e->sh = tile->sh; e->th = tile->th;
         e->mask_s = tile->mask_s; e->mask_t = tile->mask_t; e->en_tlut = s_rdp.en_tlut;
+        e->tlut_base = s_rdp.tlut_base; e->tlut_type = s_rdp.tlut_type;
     }
-    *out_w = tw;
-    *out_h = th;
+    *out_w = gw;
+    *out_h = gh;
     return s_rdp.last_tex_bus;
 }
 
@@ -756,6 +784,7 @@ static void v3d_begin_frame(void)
     s_dbg_zmax = 0u;
     s_dbg_z_nose = 0u;
     s_dbg_z_clip = 0u;
+    s_dbg_tex_ovf = 0u;
 }
 
 static void v3d_emit_gouraud_tri(float x0, float y0, float z0, float r0, float g0, float b0,
@@ -804,13 +833,12 @@ static void v3d_emit_gouraud_tri(float x0, float y0, float z0, float r0, float g
 }
 
 static void v3d_emit_tex_tri(int tilenum,
-                             float x0, float y0, float z0, float u0, float v0, float r0, float g0, float b0,
-                             float x1, float y1, float z1, float u1, float v1, float r1, float g1, float b1,
-                             float x2, float y2, float z2, float u2, float v2, float r2, float g2, float b2)
+                             float x0, float y0, float z0, float wc0, float u0, float v0, float r0, float g0, float b0,
+                             float x1, float y1, float z1, float wc1, float u1, float v1, float r1, float g1, float b1,
+                             float x2, float y2, float z2, float wc2, float u2, float v2, float r2, float g2, float b2)
 {
     if (!s_v3d_ready) return;
     s_dbg_t_tris++;
-    (void)r0; (void)g0; (void)b0; (void)r1; (void)g1; (void)b1; (void)r2; (void)g2; (void)b2;
     if (s_vert_off + 64u > OFF_VERTS_END || s_nvs_off + 16u > OFF_NVSTATES_END ||
         s_uni_off + 16u > OFF_UNIFORMS_END ||
         (uint32_t)(s_bin_ptr - s_gpu_arm) + 20u > OFF_BIN_CL_END)
@@ -819,14 +847,19 @@ static void v3d_emit_tex_tri(int tilenum,
     int tw = 32, th = 32;
     uint32_t tex_bus = upload_tile_to_gpu(tilenum, &tw, &th);
     const n32_tile *tile = &s_rdp.tile[tilenum];
-    uint32_t wrap_s = (tile->cs || tile->mask_s == 0) ? 1u : 0u;
-    uint32_t wrap_t = (tile->ct || tile->mask_t == 0) ? 1u : 0u;
+    uint32_t wrap_s = (tile->cs || tile->mask_s == 0 || (tw & (tw - 1)) != 0) ? 1u : (tile->ms ? 2u : 0u);
+    uint32_t wrap_t = (tile->ct || tile->mask_t == 0 || (th & (th - 1)) != 0) ? 1u : (tile->mt ? 2u : 0u);
+
+    uint32_t tr = (uint32_t)CLAMP_F((r0 + r1 + r2) * (255.0f / 3.0f), 0.0f, 255.0f);
+    uint32_t tg = (uint32_t)CLAMP_F((g0 + g1 + g2) * (255.0f / 3.0f), 0.0f, 255.0f);
+    uint32_t tb = (uint32_t)CLAMP_F((b0 + b1 + b2) * (255.0f / 3.0f), 0.0f, 255.0f);
+    uint32_t tint_abgr = 0xFF000000u | (tb << 16) | (tg << 8) | tr;
 
     uint32_t uoff = s_uni_off;
     uint32_t *pu = (uint32_t *)(s_gpu_arm + uoff);
-    pu[0] = (tex_bus & 0xFFFFF000u);
-    pu[1] = (1u << 31) | ((uint32_t)th << 20) | ((uint32_t)tw << 8) | (1u << 7) | (1u << 4) | (wrap_t << 2) | wrap_s;
-    pu[2] = 0u;
+    pu[0] = tint_abgr;
+    pu[1] = (tex_bus & 0xFFFFF000u);
+    pu[2] = (1u << 31) | ((uint32_t)th << 20) | ((uint32_t)tw << 8) | (1u << 7) | (1u << 4) | (wrap_t << 2) | wrap_s;
     pu[3] = 0u;
     s_uni_off += 16u;
 
@@ -847,6 +880,7 @@ static void v3d_emit_tex_tri(int tilenum,
     vp = ClFloat(vp, u1 * invw); vp = ClFloat(vp, v1 * invh);
     vp = ClU16(vp, (uint16_t)ix2); vp = ClU16(vp, (uint16_t)iy2); vp = ClFloat(vp, z2); vp = ClFloat(vp, 1.0f);
     vp = ClFloat(vp, u2 * invw); vp = ClFloat(vp, v2 * invh);
+    (void)wc0; (void)wc1; (void)wc2;
     s_vert_off += 64u;
 
     uint32_t nvoff = s_nvs_off;
@@ -1145,13 +1179,13 @@ static void cmd_tex_rect(const uint32_t *w, int flip)
     v3d_set_cfg_depth(0x70u); /* ALWAYS, no Z-update for 2D tex rect */
     if (!flip)
     {
-        v3d_emit_tex_tri(tilenum, x0, y0, z2d, s0, t0, 1.0f, 1.0f, 1.0f,  x1, y0, z2d, s1, t0, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, s1, t1, 1.0f, 1.0f, 1.0f);
-        v3d_emit_tex_tri(tilenum, x0, y0, z2d, s0, t0, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, s1, t1, 1.0f, 1.0f, 1.0f,  x0, y1, z2d, s0, t1, 1.0f, 1.0f, 1.0f);
+        v3d_emit_tex_tri(tilenum, x0, y0, z2d, 1.0f, s0, t0, 1.0f, 1.0f, 1.0f,  x1, y0, z2d, 1.0f, s1, t0, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, 1.0f, s1, t1, 1.0f, 1.0f, 1.0f);
+        v3d_emit_tex_tri(tilenum, x0, y0, z2d, 1.0f, s0, t0, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, 1.0f, s1, t1, 1.0f, 1.0f, 1.0f,  x0, y1, z2d, 1.0f, s0, t1, 1.0f, 1.0f, 1.0f);
     }
     else
     {
-        v3d_emit_tex_tri(tilenum, x0, y0, z2d, t0, s0, 1.0f, 1.0f, 1.0f,  x1, y0, z2d, t0, s1, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, t1, s1, 1.0f, 1.0f, 1.0f);
-        v3d_emit_tex_tri(tilenum, x0, y0, z2d, t0, s0, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, t1, s1, 1.0f, 1.0f, 1.0f,  x0, y1, z2d, t1, s0, 1.0f, 1.0f, 1.0f);
+        v3d_emit_tex_tri(tilenum, x0, y0, z2d, 1.0f, t0, s0, 1.0f, 1.0f, 1.0f,  x1, y0, z2d, 1.0f, t0, s1, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, 1.0f, t1, s1, 1.0f, 1.0f, 1.0f);
+        v3d_emit_tex_tri(tilenum, x0, y0, z2d, 1.0f, t0, s0, 1.0f, 1.0f, 1.0f,  x1, y1, z2d, 1.0f, t1, s1, 1.0f, 1.0f, 1.0f,  x0, y1, z2d, 1.0f, t1, s0, 1.0f, 1.0f, 1.0f);
     }
 }
 
@@ -1266,21 +1300,30 @@ static void cmd_triangle(const uint32_t *w, int has_shade, int has_tex, int has_
         float sl_f = (float)(tile->sl >> 2);
         float tl_f = (float)(tile->tl >> 2);
 
-        /* Interpolate raw S, T, W to triangle corners, then perspective-divide (S/W, T/W) */
-        float w_h_m = ww + dwde * dym;
+        /* Interpolate raw S, T, W to triangle corners, divide (S/W, T/W) at vertex,
+         * and pass wc = W/32768 so VideoCore IV hardware does per-pixel perspective! */
+        float w_h_m   = ww + dwde * dym;
         float w_m_top = ww + dwdx * (xm - xh);
-        float w_m_m = w_h_m + dwdx * (x_m_m - x_h_m);
-        float w_l_m = w_h_m + dwdx * (xl - x_h_m);
-        float w_h_l = ww + dwde * dyl;
-        float w_l_l = w_h_l + dwdx * (x_l_l - x_h_l);
+        float w_m_m   = w_h_m + dwdx * (x_m_m - x_h_m);
+        float w_l_m   = w_h_m + dwdx * (xl - x_h_m);
+        float w_h_l   = ww + dwde * dyl;
+        float w_l_l   = w_h_l + dwdx * (x_l_l - x_h_l);
 
-        float iw0     = (s_rdp.persp_tex_en && ww      > 1.0f) ? CLAMP_F(32768.0f / ww,      0.125f, 8.0f) : 1.0f;
-        float iw_mt   = (s_rdp.persp_tex_en && w_m_top > 1.0f) ? CLAMP_F(32768.0f / w_m_top, 0.125f, 8.0f) : 1.0f;
-        float iw_hm   = (s_rdp.persp_tex_en && w_h_m   > 1.0f) ? CLAMP_F(32768.0f / w_h_m,   0.125f, 8.0f) : 1.0f;
-        float iw_mm   = (s_rdp.persp_tex_en && w_m_m   > 1.0f) ? CLAMP_F(32768.0f / w_m_m,   0.125f, 8.0f) : 1.0f;
-        float iw_lm   = (s_rdp.persp_tex_en && w_l_m   > 1.0f) ? CLAMP_F(32768.0f / w_l_m,   0.125f, 8.0f) : 1.0f;
-        float iw_hl   = (s_rdp.persp_tex_en && w_h_l   > 1.0f) ? CLAMP_F(32768.0f / w_h_l,   0.125f, 8.0f) : 1.0f;
-        float iw_ll   = (s_rdp.persp_tex_en && w_l_l   > 1.0f) ? CLAMP_F(32768.0f / w_l_l,   0.125f, 8.0f) : 1.0f;
+        float wc0   = (s_rdp.persp_tex_en && ww      > 1.0f) ? CLAMP_F(ww      * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_mt = (s_rdp.persp_tex_en && w_m_top > 1.0f) ? CLAMP_F(w_m_top * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_hm = (s_rdp.persp_tex_en && w_h_m   > 1.0f) ? CLAMP_F(w_h_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_mm = (s_rdp.persp_tex_en && w_m_m   > 1.0f) ? CLAMP_F(w_m_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_lm = (s_rdp.persp_tex_en && w_l_m   > 1.0f) ? CLAMP_F(w_l_m   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_hl = (s_rdp.persp_tex_en && w_h_l   > 1.0f) ? CLAMP_F(w_h_l   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+        float wc_ll = (s_rdp.persp_tex_en && w_l_l   > 1.0f) ? CLAMP_F(w_l_l   * (1.0f / 32768.0f), 0.0005f, 8.0f) : 1.0f;
+
+        float iw0   = 1.0f / wc0;
+        float iw_mt = 1.0f / wc_mt;
+        float iw_hm = 1.0f / wc_hm;
+        float iw_mm = 1.0f / wc_mm;
+        float iw_lm = 1.0f / wc_lm;
+        float iw_hl = 1.0f / wc_hl;
+        float iw_ll = 1.0f / wc_ll;
 
         float rs_hm = s + dsde * dym, rt_hm = t + dtde * dym;
         float rs_hl = s + dsde * dyl, rt_hl = t + dtde * dyl;
@@ -1333,17 +1376,17 @@ static void cmd_triangle(const uint32_t *w, int has_shade, int has_tex, int has_
 
         if (dym > 0.1f)
         {
-            v3d_emit_tex_tri(tilenum, xh, yh, z, sb, tb, tr0, tg0, tb0,  x_h_m, ym, z_h_m, s_h_m, t_h_m, r_h_m, g_h_m, b_h_m,  x_m_m, ym, z_m_m, s_m_m, t_m_m, r_m_m, g_m_m, b_m_m);
+            v3d_emit_tex_tri(tilenum, xh, yh, z, wc0, sb, tb, tr0, tg0, tb0,  x_h_m, ym, z_h_m, wc_hm, s_h_m, t_h_m, r_h_m, g_h_m, b_h_m,  x_m_m, ym, z_m_m, wc_mm, s_m_m, t_m_m, r_m_m, g_m_m, b_m_m);
             if ((xm - xh > 0.1f) || (xh - xm > 0.1f))
             {
                 float z_m_top = CLAMP_F(z + dzdx * (xm - xh), 0.0f, 1.0f);
-                v3d_emit_tex_tri(tilenum, xh, yh, z, sb, tb, tr0, tg0, tb0,  x_m_m, ym, z_m_m, s_m_m, t_m_m, r_m_m, g_m_m, b_m_m,  xm, yh, z_m_top, s_m_top, t_m_top, r_m_top, g_m_top, b_m_top);
+                v3d_emit_tex_tri(tilenum, xh, yh, z, wc0, sb, tb, tr0, tg0, tb0,  x_m_m, ym, z_m_m, wc_mm, s_m_m, t_m_m, r_m_m, g_m_m, b_m_m,  xm, yh, z_m_top, wc_mt, s_m_top, t_m_top, r_m_top, g_m_top, b_m_top);
             }
         }
         if (dyl_m > 0.1f)
         {
-            v3d_emit_tex_tri(tilenum, x_h_m, ym, z_h_m, s_h_m, t_h_m, r_h_m, g_h_m, b_h_m,  x_h_l, yl, z_h_l, s_h_l, t_h_l, r_h_l, g_h_l, b_h_l,  x_l_l, yl, z_l_l, s_l_l, t_l_l, r_l_l, g_l_l, b_l_l);
-            v3d_emit_tex_tri(tilenum, x_h_m, ym, z_h_m, s_h_m, t_h_m, r_h_m, g_h_m, b_h_m,  x_l_l, yl, z_l_l, s_l_l, t_l_l, r_l_l, g_l_l, b_l_l,  xl, ym, z_l_m, s_l_m, t_l_m, r_l_m, g_l_m, b_l_m);
+            v3d_emit_tex_tri(tilenum, x_h_m, ym, z_h_m, wc_hm, s_h_m, t_h_m, r_h_m, g_h_m, b_h_m,  x_h_l, yl, z_h_l, wc_hl, s_h_l, t_h_l, r_h_l, g_h_l, b_h_l,  x_l_l, yl, z_l_l, wc_ll, s_l_l, t_l_l, r_l_l, g_l_l, b_l_l);
+            v3d_emit_tex_tri(tilenum, x_h_m, ym, z_h_m, wc_hm, s_h_m, t_h_m, r_h_m, g_h_m, b_h_m,  x_l_l, yl, z_l_l, wc_ll, s_l_l, t_l_l, r_l_l, g_l_l, b_l_l,  xl, ym, z_l_m, wc_lm, s_l_m, t_l_m, r_l_m, g_l_m, b_l_m);
         }
     }
     else
