@@ -1,8 +1,9 @@
 # Build mupen32plus_libretro.so for Linux x86_64 RetroArch
-# Uses ConsoleOS's n32_soft_rdp.c software RDP with parallel-n64's RSP HLE emitters.
+# Uses parallel-n64's accurate angrylion RDP (n64video.c) with -DMUPEN32_FAST_RDP
+# as a clean, rock-solid "Nintendo 32" baseline (zero cracks, exact Z-buffer & textures).
 
 ROOT_DIR    := ../../parallel-n64
-BUILD_DIR   := build/mupen32plus_libretro
+BUILD_DIR   := build/mupen32plus_al_libretro
 OUTPUT      := build/mupen32plus_libretro.so
 
 CC  := gcc
@@ -26,12 +27,11 @@ ENABLE_64BIT_HACKS := 0
 
 include $(ROOT_DIR)/Makefile.common
 
-SOURCES_C   := $(filter-out %mupen64plus-video-angrylion/n64video.c,$(SOURCES_C))
 SOURCES_C   := $(sort $(SOURCES_C))
 SOURCES_CXX := $(sort $(SOURCES_CXX))
 SOURCES_ASM := $(sort $(SOURCES_ASM))
 
-DEFINES := -D__LIBRETRO__ -DMUPEN32_SOFT_RDP -DNO_OPENGL \
+DEFINES := -D__LIBRETRO__ -DN32_NO_DITHER -DN32_NEAREST_TEX -DNO_OPENGL \
            -DNO_ASM -DM64P_COMPONENT_API=1 \
            -DHAVE_THR_AL -DFRONTEND_SUPPORTS_RGB565 \
            -DHAVE_STDINT_H -DHAVE_INTTYPES_H -D__STDC_FORMAT_MACROS \
@@ -43,21 +43,17 @@ CFLAGS   := $(COMMON_FLAGS) -std=gnu11
 CXXFLAGS := $(COMMON_FLAGS) -std=gnu++11 -fno-exceptions -fno-rtti
 ASFLAGS  := $(OPT_FLAGS) $(DEFINES) $(INCFLAGS)
 
-OBJS_C   := $(patsubst $(ROOT_DIR)/%.c,$(BUILD_DIR)/%.o,$(SOURCES_C))
-OBJS_CXX := $(patsubst $(ROOT_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SOURCES_CXX))
-OBJS_ASM := $(patsubst $(ROOT_DIR)/%.S,$(BUILD_DIR)/%.o,$(SOURCES_ASM))
-LOCAL_OBJ := $(BUILD_DIR)/n32_soft_rdp.o $(BUILD_DIR)/n32_soft_host_stubs.o
-ALL_OBJS := $(LOCAL_OBJ) $(OBJS_C) $(OBJS_CXX) $(OBJS_ASM)
+OBJS_C    := $(patsubst $(ROOT_DIR)/%.c,$(BUILD_DIR)/%.o,$(SOURCES_C))
+OBJS_CXX  := $(patsubst $(ROOT_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(SOURCES_CXX))
+OBJS_ASM  := $(patsubst $(ROOT_DIR)/%.S,$(BUILD_DIR)/%.o,$(SOURCES_ASM))
+LOCAL_OBJ := $(BUILD_DIR)/n32_al_host_stubs.o
+ALL_OBJS  := $(LOCAL_OBJ) $(OBJS_C) $(OBJS_CXX) $(OBJS_ASM)
 
 .PHONY: all clean
 
 all: $(OUTPUT)
 
-$(BUILD_DIR)/n32_soft_rdp.o: n32_soft_rdp.c
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c -o $@ $<
-
-$(BUILD_DIR)/n32_soft_host_stubs.o: n32_soft_host_stubs.c
+$(BUILD_DIR)/n32_al_host_stubs.o: n32_al_host_stubs.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
