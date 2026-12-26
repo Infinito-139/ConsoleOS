@@ -6,10 +6,11 @@ DATA_DIR=/data
 
 case "$1" in
   start)
-    mkdir -p "$DATA_DIR/roms/atari2600" "$DATA_DIR/roms/gb" "$DATA_DIR/roms/gbc" \
-             "$DATA_DIR/roms/gba" "$DATA_DIR/roms/nes" "$DATA_DIR/roms/snes" \
-             "$DATA_DIR/roms/megadrive" "$DATA_DIR/roms/sms" "$DATA_DIR/roms/sega32x" \
-             "$DATA_DIR/roms/segacd" "$DATA_DIR/roms/psx" "$DATA_DIR/roms/n64" \
+    mkdir -p "$DATA_DIR/roms/arcade" "$DATA_DIR/roms/atari2600" "$DATA_DIR/roms/gb" \
+             "$DATA_DIR/roms/gbc" "$DATA_DIR/roms/gba" "$DATA_DIR/roms/nes" \
+             "$DATA_DIR/roms/snes" "$DATA_DIR/roms/megadrive" "$DATA_DIR/roms/sms" \
+             "$DATA_DIR/roms/sega32x" "$DATA_DIR/roms/segacd" "$DATA_DIR/roms/psx" \
+             "$DATA_DIR/roms/ports" "$DATA_DIR/roms/n64" \
              "$DATA_DIR/cores" "$DATA_DIR/saves" "$DATA_DIR/bios" /media
     # Lock Pi 3B CPU to full 1200 MHz for smooth emulation
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
@@ -29,7 +30,12 @@ case "$1" in
       esac
       /usr/sbin/consoleos-automount add "$name" &
     done
+    # Load Bluetooth input modules for controllers (classic + BLE/HID)
+    modprobe -q uhid 2>/dev/null || true
+    modprobe -q hidp 2>/dev/null || true
     if [ -x "$DAEMON" ]; then
+      echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
+      printf '\033[2J\033[H\033[?25l\033[?1c' > /dev/tty1 2>/dev/null || true
       echo "Starting ConsoleOS..."
       "$DAEMON" >/tmp/consoleos.log 2>&1 &
     fi
