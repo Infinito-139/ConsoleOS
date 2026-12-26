@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <unistd.h>
 #include <GLES2/gl2ext.h>
 
@@ -1014,16 +1015,20 @@ static bool retro_env_cb(unsigned cmd, void *data) {
                         { "mame2003-plus_skip_warnings",      "enabled" },
                         { "mame2003-plus_input_interface",    "simultaneous" },
 
-                        /* EDuke32 (Duke Nukem 3D) — Authentic 320x200 4:3 */
-                        { "eduke32_resolution",                "320x200" },
+                        /* Rednukem-Duke (Duke Nukem 3D) — 320x240 Native 4:3 */
+                        { "rednukem_duke_resolution",          "320x240" },
+                        { "rednukem_duke_freeaim",             "enabled" },
+
+                        /* EDuke32 (Duke Nukem 3D) — 320x240 Native 4:3 */
+                        { "eduke32_resolution",                "320x240" },
                         { "eduke32_freeaim",                   "enabled" },
 
-                        /* VoidSW (Shadow Warrior) — Authentic 320x200 4:3 */
-                        { "voidsw_resolution",                 "320x200" },
+                        /* VoidSW (Shadow Warrior) — 320x240 Native 4:3 */
+                        { "voidsw_resolution",                 "320x240" },
                         { "voidsw_freeaim",                    "enabled" },
 
-                        /* NBlood (Blood) — Authentic 320x200 4:3 */
-                        { "nblood_resolution",                 "320x200" },
+                        /* NBlood (Blood) — 320x240 Native 4:3 */
+                        { "nblood_resolution",                 "320x240" },
                         { "nblood_freeaim",                    "enabled" },
 
                         /* PrBoom (Doom / Heretic / Hexen) — Classic 320x200 */
@@ -1497,6 +1502,8 @@ static int show_pause_menu(const char *rom_title) {
     return ret_action;
 }
 
+static void crash_signal_handler(int sig);
+
 static void run_libretro_game(const char *core_path, const char *rom_path) {
     void *h = dlopen(core_path, RTLD_LAZY);
     if (!h) { fprintf(stderr, "dlopen(%s): %s\n", core_path, dlerror()); return; }
@@ -1573,6 +1580,12 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     }
 
     if (r_load(&gi)) {
+        /* Re-install crash handler after core init (loguru overrides signal handlers) */
+        signal(SIGSEGV, crash_signal_handler);
+        signal(SIGABRT, crash_signal_handler);
+        signal(SIGBUS,  crash_signal_handler);
+        signal(SIGFPE,  crash_signal_handler);
+        signal(SIGILL,  crash_signal_handler);
         if (r_set_port_dev) {
             if (strstr(core_path, "tyrquake"))
                 r_set_port_dev(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2)); /* RETRO_DEVICE_MODERN (dual-analog FPS) */
@@ -1685,7 +1698,7 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
                 fprintf(stderr, "tyrquake: applied RETRO_DEVICE_MODERN (0x%x) binds after frame 2\n",
                         RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2));
             }
-            if (g_run_calls == 30 || g_run_calls == 180) {
+            if (g_run_calls == 30 || g_run_calls == 180 || (g_run_calls <= 600 && (g_run_calls % 60) == 0)) {
                 double el = (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq;
                 double mfps = el > 0.001 ? (double)g_run_calls / el : 0.0;
                 fprintf(stderr, "stats run=%u vid=%u (hw=%u sw=%u null=%u) aud=%u fps=%.1f\n",
@@ -1737,6 +1750,15 @@ static void run_libretro_game(const char *core_path, const char *rom_path) {
     free(rom_buf);
     if (used_zip) clear_dir_files("/tmp/consoleos_zip");
     r_deinit();
+    /* Build Engine cores (eduke32/rednukem/voidsw/nblood) keep dirty global/TLS state across reloads.
+     * Relaunch ConsoleOS cleanly so exiting and re-entering never crashes. */
+    if (strstr(core_path, "eduke32") || strstr(core_path, "rednukem") ||
+        strstr(core_path, "voidsw")  || strstr(core_path, "nblood")) {
+        sync_log_to_usb();
+        SDL_Quit();
+        execl("/usr/bin/consoleos", "consoleos", (char *)NULL);
+        _exit(0);
+    }
     dlclose(h);
 }
 
@@ -1905,15 +1927,18 @@ static const char *core_for_rom(const system_def_t *sys, const char *rom_name) {
     if (strcmp(sys->id, "ports") != 0) return sys->core;
     if (has_ext_ci(rom_name, "rff") || strcasestr(rom_name, "blood"))
         return "nblood_libretro.so";
+    if (has_ext_ci(rom_name, "z64") || has_ext_ci(rom_name, "n64") ||
+        has_ext_ci(rom_name, "v64") || strcasestr(rom_name, "duke64"))
+        return "rednukem_duke_libretro.so";
     if (has_ext_ci(rom_name, "grp")) {
         if (strcasestr(rom_name, "sw") || strcasestr(rom_name, "shadow"))
             return "voidsw_libretro.so";
-        return "eduke32_libretro.so";
+        return "rednukem_duke_libretro.so";
     }
     if (strcasestr(rom_name, "shadow") || strcasestr(rom_name, "voidsw"))
         return "voidsw_libretro.so";
-    if (strcasestr(rom_name, "duke3d") || strcasestr(rom_name, "eduke"))
-        return "eduke32_libretro.so";
+    if (strcasestr(rom_name, "duke3d") || strcasestr(rom_name, "eduke") || strcasestr(rom_name, "rednukem"))
+        return "rednukem_duke_libretro.so";
     if (has_ext_ci(rom_name, "wad") || strcasestr(rom_name, "doom") ||
         strcasestr(rom_name, "heretic") || strcasestr(rom_name, "hexen") ||
         strcasestr(rom_name, "prboom"))
@@ -1948,6 +1973,7 @@ static bool find_port_entry_in_dir(const char *dir, char *out_path, size_t out_s
             if (strcasecmp(de->d_name, "vacation.grp") == 0 ||
                 strcasecmp(de->d_name, "nwinter.grp") == 0 ||
                 strcasecmp(de->d_name, "dukedc.grp") == 0 ||
+                strcasecmp(de->d_name, "duke64.z64") == 0 ||
                 strcasecmp(de->d_name, "pak0.pak") == 0 ||
                 strcasecmp(de->d_name, "pak0.pk3") == 0 ||
                 strcasecmp(de->d_name, "sw.grp") == 0 ||
@@ -1961,6 +1987,9 @@ static bool find_port_entry_in_dir(const char *dir, char *out_path, size_t out_s
             } else if (!fallback[0] && (has_ext_ci(de->d_name, "wad") ||
                                  has_ext_ci(de->d_name, "grp") ||
                                  has_ext_ci(de->d_name, "rff") ||
+                                 has_ext_ci(de->d_name, "z64") ||
+                                 has_ext_ci(de->d_name, "n64") ||
+                                 has_ext_ci(de->d_name, "v64") ||
                                  has_ext_ci(de->d_name, "pak") ||
                                  has_ext_ci(de->d_name, "pk3"))) {
                 snprintf(fallback, sizeof(fallback), "%s", full);
@@ -2051,10 +2080,22 @@ static int scan_roms(const char *sys_id, rom_entry_t *out) {
     return n;
 }
 
+static void crash_signal_handler(int sig) {
+    fprintf(stderr, "FATAL SIGNAL %d in ConsoleOS!\n", sig);
+    sync_log_to_usb();
+    _exit(128 + sig);
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    signal(SIGSEGV, crash_signal_handler);
+    signal(SIGABRT, crash_signal_handler);
+    signal(SIGBUS,  crash_signal_handler);
+    signal(SIGFPE,  crash_signal_handler);
+    signal(SIGILL,  crash_signal_handler);
+    atexit(sync_log_to_usb);
     fprintf(stderr, "ConsoleOS v0.2 starting...\n");
     {
         FILE *cf = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "r");
