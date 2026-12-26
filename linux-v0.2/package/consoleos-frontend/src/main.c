@@ -1174,6 +1174,83 @@ static bool extract_zip_rom(const char *zip_path, const char *valid_exts,
     return true;
 }
 
+static void do_system_power(bool reboot) {
+    save_settings();
+    sync_log_to_usb();
+    draw_rect(0, 0, 640, 360, COL_BG);
+    draw_rrect(160, 128, 320, 84, COL_BAR);
+    draw_border(160, 128, 320, 84, COL_ACCENT);
+    draw_text_center(320, 154, reboot ? "REBOOTING..." : "SHUTTING DOWN...", COL_TEXT, 2);
+    draw_text_center(320, 184, "SYNCING FILESYSTEM", COL_MUTED, 1);
+    present_rgba(g_ui_fb, 640, 360);
+    sync();
+    SDL_Delay(400);
+    sync();
+    if (system(reboot ? "reboot" : "poweroff") != 0)
+        fprintf(stderr, "power command failed\n");
+    SDL_Delay(3000);
+}
+
+static void show_power_menu(void) {
+    /* Wait until HOME / ESC is released so we don't bounce */
+    for (int i = 0; i < 60; i++) {
+        poll_input();
+        bool home = g_pad && SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_GUIDE);
+        const Uint8 *k = SDL_GetKeyboardState(NULL);
+        if (!home && !k[SDL_SCANCODE_ESCAPE]) break;
+        SDL_Delay(10);
+    }
+    g_pause_req = false;
+
+    int sel = 0; /* 0=CANCEL, 1=REBOOT, 2=SHUTDOWN */
+    uint8_t prev_up = 1, prev_dn = 1, prev_ok = 1, prev_bk = 1;
+    const char *items[3] = { "CANCEL", "REBOOT", "SHUTDOWN" };
+
+    while (1) {
+        poll_input();
+        uint8_t up = g_pad_state[RETRO_DEVICE_ID_JOYPAD_UP];
+        uint8_t dn = g_pad_state[RETRO_DEVICE_ID_JOYPAD_DOWN];
+        uint8_t ok = g_pad_state[RETRO_DEVICE_ID_JOYPAD_B] || g_pad_state[RETRO_DEVICE_ID_JOYPAD_START];
+        uint8_t bk = g_pad_state[RETRO_DEVICE_ID_JOYPAD_A];
+
+        if (g_pause_req) { g_pause_req = false; return; }
+        if (up && !prev_up) sel = (sel + 2) % 3;
+        if (dn && !prev_dn) sel = (sel + 1) % 3;
+        if (bk && !prev_bk) return;
+        if (ok && !prev_ok) {
+            if (sel == 0) return;
+            if (sel == 1) { do_system_power(true); return; }
+            if (sel == 2) { do_system_power(false); return; }
+        }
+        prev_up = up; prev_dn = dn; prev_ok = ok; prev_bk = bk;
+
+        draw_rect(0, 0, 640, 360, COL_BG);
+        draw_rrect(150, 74, 340, 212, COL_BAR);
+        draw_border(150, 74, 340, 212, COL_ACCENT);
+        draw_text_center(320, 92, "POWER", COL_TEXT, 2);
+        draw_text_center(320, 118, "CONSOLEOS V0.2", COL_MUTED, 1);
+        draw_rect(170, 134, 300, 1, COL_BORDER);
+
+        for (int i = 0; i < 3; i++) {
+            int y = 148 + i * 38;
+            bool active = (i == sel);
+            draw_rrect(178, y, 284, 28, active ? COL_SEL : COL_PANEL);
+            if (active) draw_border(178, y, 284, 28, COL_ACCENT);
+            draw_text_center(320, y + 7, items[i], active ? COL_TEXT : COL_MUTED, 2);
+        }
+
+        draw_rect(0, 326, 640, 1, COL_BORDER);
+        draw_rect(0, 327, 640, 33, COL_BAR);
+        int bx = 18;
+        bx += draw_pill(bx, 337, "A", COL_BG, COL_ACCENT) + 4;
+        draw_text(bx, 340, "SELECT", COL_MUTED, 1); bx += 54;
+        bx += draw_pill(bx, 337, "B", COL_BG, COL_TEXT) + 4;
+        draw_text(bx, 340, "CANCEL", COL_MUTED, 1);
+        present_rgba(g_ui_fb, 640, 360);
+        SDL_Delay(16);
+    }
+}
+
 static void swap_to_disc(unsigned idx) {
     if (!g_disk_cb.set_eject_state || !g_disk_cb.set_image_index) return;
     unsigned cur = g_disk_cb.get_image_index ? g_disk_cb.get_image_index() : 0;
@@ -1747,6 +1824,12 @@ int main(int argc, char **argv) {
         uint8_t sl = g_pad_state[RETRO_DEVICE_ID_JOYPAD_SELECT];
         static uint8_t prev_sl = 0;
 
+        if (g_pause_req) {
+            g_pause_req = false;
+            show_power_menu();
+            prev_up = 1; prev_dn = 1; prev_lf = 1; prev_rt = 1; prev_ok = 1; prev_bk = 1; prev_sl = 1;
+            continue;
+        }
         if (mode == MODE_SYSTEMS) {
             if ((lf && !prev_lf) || (up && !prev_up))
                 sel_sys = (sel_sys + TOTAL_MAIN_ITEMS - 1) % TOTAL_MAIN_ITEMS;
@@ -2014,7 +2097,7 @@ int main(int argc, char **argv) {
             bx += draw_pill(bx, 337, "B", COL_BG, COL_TEXT) + 4;
             draw_text(bx, 340, "SAVE+BACK", COL_MUTED, 1);
         }
-        draw_text(548, 340, "HOME: MENU", COL_MUTED, 1);
+        draw_text(540, 340, "HOME: POWER", COL_MUTED, 1);
 
         present_rgba(g_ui_fb, 640, 360);
         SDL_Delay(16);
