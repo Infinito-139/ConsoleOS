@@ -220,6 +220,9 @@ static GLint g_pos_loc = 0, g_uv_loc = 0, g_tex_loc = 0;
 static GLuint g_prog_sharp = 0;
 static GLint g_s_pos_loc = 0, g_s_uv_loc = 0, g_s_tex_loc = 0;
 static GLint g_s_size_loc = 0, g_s_scale_loc = 0;
+static GLuint g_prog_crt = 0;
+static GLint g_c_pos_loc = 0, g_c_uv_loc = 0, g_c_tex_loc = 0;
+static GLint g_c_size_loc = 0, g_c_out_loc = 0;
 static float g_game_aspect = 0.0f;
 
 /* Lock-friendly stereo S16 ringbuffer for click-free audio */
@@ -227,6 +230,8 @@ static float g_game_aspect = 0.0f;
 static int16_t g_aud_ring[AUDIO_RING_FRAMES * 2];
 static volatile unsigned g_aud_r = 0, g_aud_w = 0;
 static int16_t g_aud_last_l = 0, g_aud_last_r = 0;
+static int32_t g_aud_lp_l = 0, g_aud_lp_r = 0;
+static volatile int g_aud_lp_enabled = 0;
 
 static unsigned aud_ring_used(void) {
     unsigned r = g_aud_r, w = g_aud_w;
@@ -238,12 +243,12 @@ static void sdl_audio_pull_cb(void *userdata, Uint8 *stream, int len) {
     int16_t *out = (int16_t *)stream;
     unsigned frames = (unsigned)(len / 4);
     unsigned r = g_aud_r, w = g_aud_w;
+    int use_lp = g_aud_lp_enabled;
     for (unsigned i = 0; i < frames; i++) {
+        int16_t l, rv;
         if (r != w) {
-            int16_t l = g_aud_ring[r * 2];
-            int16_t rv = g_aud_ring[r * 2 + 1];
-            out[i * 2] = l;
-            out[i * 2 + 1] = rv;
+            l = g_aud_ring[r * 2];
+            rv = g_aud_ring[r * 2 + 1];
             g_aud_last_l = l;
             g_aud_last_r = rv;
             r = (r + 1) % AUDIO_RING_FRAMES;
@@ -251,9 +256,18 @@ static void sdl_audio_pull_cb(void *userdata, Uint8 *stream, int len) {
             /* Gentle decay to zero on underrun instead of hard pop */
             g_aud_last_l = (int16_t)((g_aud_last_l * 31) / 32);
             g_aud_last_r = (int16_t)((g_aud_last_r * 31) / 32);
-            out[i * 2] = g_aud_last_l;
-            out[i * 2 + 1] = g_aud_last_r;
+            l = g_aud_last_l;
+            rv = g_aud_last_r;
         }
+        if (use_lp) {
+            /* 1-pole low-pass filter (~60% strength) — works uniformly on all 8 cores */
+            g_aud_lp_l += ((int32_t)l  - g_aud_lp_l) * 102 / 256;
+            g_aud_lp_r += ((int32_t)rv - g_aud_lp_r) * 102 / 256;
+            l  = (int16_t)g_aud_lp_l;
+            rv = (int16_t)g_aud_lp_r;
+        }
+        out[i * 2]     = l;
+        out[i * 2 + 1] = rv;
     }
     g_aud_r = r;
 }
@@ -286,6 +300,7 @@ static char g_save_name_override[256] = "";
 typedef struct {
     int aspect_full;       /* 0=AUTO, 1=FULL 16:9 */
     int video_smooth;      /* 0=NEAREST, 1=SHARP BILINEAR, 2=LINEAR */
+    int audio_filter;      /* 0=OFF, 1=LOW PASS 60% */
     int n64_res_480p;      /* 0=320x240, 1=640x480 */
     int nes_ntsc;          /* 0=OFF, 1=COMPOSITE */
     int audio_enabled;     /* 1=ON, 0=OFF */
@@ -296,6 +311,7 @@ typedef struct {
 static settings_t g_cfg = {
     .aspect_full = 0,
     .video_smooth = 1, /* Default to crisp Sharp Bilinear */
+    .audio_filter = 0,
     .n64_res_480p = 0,
     .nes_ntsc = 0,
     .audio_enabled = 1,
@@ -316,6 +332,7 @@ static void apply_cpu_governor(void) {
 }
 
 static void save_settings(void) {
+    g_aud_lp_enabled = g_cfg.audio_filter;
     mkdir(DATA_DIR, 0755);
     FILE *f = fopen(CFG_PATH, "w");
     if (!f) {
@@ -324,6 +341,7 @@ static void save_settings(void) {
     }
     fprintf(f, "aspect_full=%d\n", g_cfg.aspect_full);
     fprintf(f, "video_smooth=%d\n", g_cfg.video_smooth);
+    fprintf(f, "audio_filter=%d\n", g_cfg.audio_filter);
     fprintf(f, "n64_res_480p=%d\n", g_cfg.n64_res_480p);
     fprintf(f, "nes_ntsc=%d\n", g_cfg.nes_ntsc);
     fprintf(f, "audio_enabled=%d\n", g_cfg.audio_enabled);
@@ -347,7 +365,8 @@ static void load_settings(void) {
         int val = 0;
         if (sscanf(line, "%63[^=]=%d", key, &val) == 2) {
             if (strcmp(key, "aspect_full") == 0)        g_cfg.aspect_full = val ? 1 : 0;
-            else if (strcmp(key, "video_smooth") == 0)  g_cfg.video_smooth = (val < 0 ? 0 : (val > 2 ? 2 : val));
+            else if (strcmp(key, "video_smooth") == 0)  g_cfg.video_smooth = (val < 0 ? 0 : (val > 3 ? 3 : val));
+            else if (strcmp(key, "audio_filter") == 0)  g_cfg.audio_filter = val ? 1 : 0;
             else if (strcmp(key, "n64_res_480p") == 0)  g_cfg.n64_res_480p = val ? 1 : 0;
             else if (strcmp(key, "nes_ntsc") == 0)      g_cfg.nes_ntsc = val ? 1 : 0;
             else if (strcmp(key, "audio_enabled") == 0) g_cfg.audio_enabled = val ? 1 : 0;
@@ -356,6 +375,7 @@ static void load_settings(void) {
         }
     }
     fclose(f);
+    g_aud_lp_enabled = g_cfg.audio_filter;
     fprintf(stderr, "Settings loaded: aspect=%d filter=%d audio=%d perf=%d usb_log=%d\n",
             g_cfg.aspect_full, g_cfg.video_smooth, g_cfg.audio_enabled, g_cfg.cpu_perf, g_cfg.usb_log);
 }
@@ -611,6 +631,37 @@ static void init_gl(void) {
     g_s_size_loc  = glGetUniformLocation(g_prog_sharp, "uTexSize");
     g_s_scale_loc = glGetUniformLocation(g_prog_sharp, "uScale");
 
+    /* CRT Lottes Fast — 1-tap lightweight GLES2 scanlines + phosphor mask for VideoCore IV */
+    static const char *fs_crt =
+        "precision mediump float; varying vec2 vUv; uniform sampler2D uTex;"
+        "uniform vec2 uTexSize; uniform vec2 uOutSize;"
+        "void main(){"
+        " vec2 pos = vUv * uTexSize;"
+        " vec2 f = fract(pos) - 0.5;"
+        " vec3 col = texture2D(uTex, vUv).rgb;"
+        " float luma = dot(col, vec3(0.299, 0.587, 0.114));"
+        " float scan_depth = mix(0.42, 0.14, luma);"
+        " float scan = 1.0 - scan_depth * (f.y * f.y * 4.0);"
+        " float px = mod(floor(gl_FragCoord.x), 3.0);"
+        " vec3 mask = vec3(0.92);"
+        " if (px < 0.5) mask.r = 1.06;"
+        " else if (px < 1.5) mask.g = 1.06;"
+        " else mask.b = 1.06;"
+        " col *= scan * mask * 1.15;"
+        " gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);"
+        "}";
+    GLuint v3 = compile_shader(GL_VERTEX_SHADER, vs);
+    GLuint f3 = compile_shader(GL_FRAGMENT_SHADER, fs_crt);
+    g_prog_crt = glCreateProgram();
+    glAttachShader(g_prog_crt, v3);
+    glAttachShader(g_prog_crt, f3);
+    glLinkProgram(g_prog_crt);
+    g_c_pos_loc  = glGetAttribLocation(g_prog_crt, "aPos");
+    g_c_uv_loc   = glGetAttribLocation(g_prog_crt, "aUv");
+    g_c_tex_loc  = glGetUniformLocation(g_prog_crt, "uTex");
+    g_c_size_loc = glGetUniformLocation(g_prog_crt, "uTexSize");
+    g_c_out_loc  = glGetUniformLocation(g_prog_crt, "uOutSize");
+
     glGenTextures(1, &g_tex);
     glBindTexture(GL_TEXTURE_2D, g_tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -644,7 +695,19 @@ static void draw_quad_with_filter(int dw, int dh, unsigned w, unsigned h,
     float sy = (verts[5] - verts[1]) * 0.5f;
     float out_w = (float)dw * sx;
     float out_h = (float)dh * sy;
-    if (filter_mode == 1 && g_prog_sharp && w > 0 && h > 0) {
+    if (filter_mode == 3 && g_prog_crt && w > 0 && h > 0) {
+        /* CRT (Lottes Fast) */
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glUseProgram(g_prog_crt);
+        glUniform1i(g_c_tex_loc, 0);
+        glUniform2f(g_c_size_loc, (GLfloat)w, (GLfloat)h);
+        glUniform2f(g_c_out_loc, out_w, out_h);
+        glEnableVertexAttribArray(g_c_pos_loc);
+        glEnableVertexAttribArray(g_c_uv_loc);
+        glVertexAttribPointer(g_c_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, verts);
+        glVertexAttribPointer(g_c_uv_loc,  2, GL_FLOAT, GL_FALSE, 0, uvs);
+    } else if (filter_mode == 1 && g_prog_sharp && w > 0 && h > 0) {
         /* Sharp Bilinear */
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -1659,7 +1722,7 @@ int main(int argc, char **argv) {
     static char disc_paths[16][PATH_MAX_LEN];
     static char active_m3u_path[PATH_MAX_LEN];
     static char active_m3u_name[256];
-    const int NUM_SETTINGS = 6;
+    const int NUM_SETTINGS = 7;
     const int TOTAL_MAIN_ITEMS = NUM_SYSTEMS + 1; /* +1 for SETTINGS */
     static rom_entry_t roms[MAX_ROMS];
     char usb_drives[MAX_USB_DRIVES][64];
@@ -1753,14 +1816,15 @@ int main(int argc, char **argv) {
                 switch (sel_set) {
                     case 0: g_cfg.aspect_full   = !g_cfg.aspect_full;   save_settings(); break;
                     case 1:
-                        if (lf && !prev_lf) g_cfg.video_smooth = (g_cfg.video_smooth + 2) % 3;
-                        else                g_cfg.video_smooth = (g_cfg.video_smooth + 1) % 3;
+                        if (lf && !prev_lf) g_cfg.video_smooth = (g_cfg.video_smooth + 3) % 4;
+                        else                g_cfg.video_smooth = (g_cfg.video_smooth + 1) % 4;
                         save_settings();
                         break;
-                    case 2: g_cfg.audio_enabled = !g_cfg.audio_enabled; save_settings(); break;
-                    case 3: g_cfg.cpu_perf      = !g_cfg.cpu_perf;      apply_cpu_governor(); save_settings(); break;
-                    case 4: g_cfg.usb_log       = !g_cfg.usb_log;       save_settings(); break;
-                    case 5: if (ok && !prev_ok) { save_settings(); mode = MODE_SYSTEMS; } break;
+                    case 2: g_cfg.audio_filter  = !g_cfg.audio_filter;  save_settings(); break;
+                    case 3: g_cfg.audio_enabled = !g_cfg.audio_enabled; save_settings(); break;
+                    case 4: g_cfg.cpu_perf      = !g_cfg.cpu_perf;      apply_cpu_governor(); save_settings(); break;
+                    case 5: g_cfg.usb_log       = !g_cfg.usb_log;       save_settings(); break;
+                    case 6: if (ok && !prev_ok) { save_settings(); mode = MODE_SYSTEMS; } break;
                 }
             }
         }
@@ -1889,33 +1953,39 @@ int main(int argc, char **argv) {
                 }
             }
         } else { /* MODE_SETTINGS */
-            const char *names[6] = {
+            const char *names[7] = {
                 "ASPECT RATIO",
                 "VIDEO FILTER",
+                "AUDIO FILTER",
                 "AUDIO",
                 "CPU GOVERNOR",
                 "USB LOG SYNC",
                 "BACK TO MENU"
             };
-            const char *vals[6] = {
-                g_cfg.aspect_full   ? "FULL 16:9" : "AUTO",
-                g_cfg.video_smooth == 0 ? "NEAREST" : (g_cfg.video_smooth == 1 ? "SHARP BILINEAR" : "LINEAR"),
-                g_cfg.audio_enabled ? "ON"        : "OFF",
+            const char *vf_lbl = (g_cfg.video_smooth == 0) ? "OFF"
+                               : (g_cfg.video_smooth == 1) ? "SHARP"
+                               : (g_cfg.video_smooth == 2) ? "SMOOTH"
+                               :                             "CRT";
+            const char *vals[7] = {
+                g_cfg.aspect_full   ? "FULL"        : "AUTO",
+                vf_lbl,
+                g_cfg.audio_filter  ? "LOW PASS"    : "OFF",
+                g_cfg.audio_enabled ? "ON"          : "OFF",
                 g_cfg.cpu_perf      ? "PERFORMANCE" : "ONDEMAND",
                 g_cfg.usb_log       ? "ON"          : "OFF",
                 ""
             };
             for (int i = 0; i < NUM_SETTINGS; i++) {
-                int y = 58 + i * 40;
+                int y = 50 + i * 36;
                 bool sel = (i == sel_set);
-                draw_rrect(24, y - 3, 592, 30, sel ? COL_SEL : COL_PANEL);
-                if (sel) draw_border(24, y - 3, 592, 30, COL_ACCENT);
-                draw_text(40, y + 8, names[i], sel ? COL_TEXT : COL_MUTED, 1);
+                draw_rrect(24, y - 3, 592, 28, sel ? COL_SEL : COL_PANEL);
+                if (sel) draw_border(24, y - 3, 592, 28, COL_ACCENT);
+                draw_text(40, y + 7, names[i], sel ? COL_TEXT : COL_MUTED, 1);
                 if (vals[i][0]) {
                     char vbuf[32];
                     snprintf(vbuf, sizeof(vbuf), "< %s >", vals[i]);
                     int vw = text_width(vbuf, 1);
-                    draw_text(596 - vw, y + 8, vbuf, sel ? COL_ACCENT : COL_CYAN, 1);
+                    draw_text(596 - vw, y + 7, vbuf, sel ? COL_ACCENT : COL_CYAN, 1);
                 }
             }
         }
